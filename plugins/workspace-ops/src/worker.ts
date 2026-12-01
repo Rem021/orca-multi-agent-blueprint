@@ -79,6 +79,7 @@ const REPLY_EXPIRE_MS = 12 * HOUR_MS
 const REPLY_POLL_MS = 45_000
 const REPLY_TEXT_LIMIT = 6_000
 const MUTED_LIMIT = 100
+const HEARTBEAT_MS = 2 * MIN_MS
 
 type PersistedState = {
   version: 1
@@ -132,6 +133,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     let serialQueue: Promise<unknown> = Promise.resolve()
     let lastBarSig = ''
     let lastPostedDigest = ''
+    let lastPostedAt = 0
 
     let currentEnv: ResolvedEnv | null = null
     let fastData: FastTelemetry | null = null
@@ -693,7 +695,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           topOffenders: panelOffenders
         },
         live: {
-          bots: fastData?.bots ?? [],
+          bots: (fastData?.bots ?? []).map((b) => ({
+            ...b,
+            workspaceId: allWorkspaces.find((w) => w.bot === b.name && w.kind === 'folder')?.id ?? allWorkspaces.find((w) => w.bot === b.name)?.id ?? null
+          })),
           totalWorkspaceCount: allWorkspaces.length,
           workspaces: panelWorkspaces,
           memory: resolvedMemory,
@@ -726,8 +731,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         latestSnapshot = buildSnapshot()
       }
       const digest = JSON.stringify({ ...latestSnapshot, generatedAt: 0 })
-      if (forcePost || digest !== lastPostedDigest) {
+      // Unchanged snapshots are skipped, but a heartbeat every 2 minutes keeps "updated …" honest.
+      if (forcePost || digest !== lastPostedDigest || Date.now() - lastPostedAt > HEARTBEAT_MS) {
         lastPostedDigest = digest
+        lastPostedAt = Date.now()
         orca.panels.post('ops.changed', latestSnapshot)
       }
       const bar = buildStatusBarState(latestSnapshot, Date.now())
@@ -1593,13 +1600,6 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           await readSettings()
           gcPreviewData = await collector.collectGcAndPreview(currentEnv)
           gcPreviewUpdatedAt = Date.now()
-          lastNotice = {
-            tone: 'success',
-            message: input?.reset
-              ? '已恢复默认清理周期与 TTL 规则（4h / 3d / 7d / 12h）'
-              : `已保存清理策略（每 ${saved.gcIntervalHours}h 清理 · scratch ${saved.scratchTtlDays}d · tests ${saved.testsTtlDays}d）`,
-            at: Date.now()
-          }
         } finally {
           busySet.delete('settings')
         }

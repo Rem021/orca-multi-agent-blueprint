@@ -218,6 +218,8 @@ export type BotInfo = {
   specialty: string
   chatCount: number
   chats: BotChatSummary[]
+  /** The bot's own folder workspace, where its chats open. */
+  workspaceId?: string | null
 }
 
 export type LiveWorkspaceState = 'working' | 'waiting' | 'blocked' | 'done' | 'active' | 'inactive'

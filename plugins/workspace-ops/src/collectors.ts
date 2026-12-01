@@ -186,7 +186,12 @@ const chatAgentCache = new Map<string, string | null>()
 
 function formatChatDisplayTitle(rawTitle: string | null | undefined, home: boolean, agent: string | null, id: string): string {
   if (home) return '主聊天'
-  const trimmed = String(rawTitle ?? '').trim()
+  let trimmed = String(rawTitle ?? '').replace(/^[\s─━—-]+/, '').trim()
+  // Orca titles a chat from its first message; ours start with a "From: PLUGIN:… Subject: …" header.
+  if (/^from:/i.test(trimmed)) {
+    const subject = /subject:\s*(.+)$/im.exec(trimmed)
+    trimmed = subject ? subject[1].replace(/^\[Ops Radar\]\s*/, '').trim() : 'Ops Radar'
+  }
   if (trimmed && trimmed !== 'Home') return trimmed
   if (agent) {
     const cap = agent.charAt(0).toUpperCase() + agent.slice(1)
