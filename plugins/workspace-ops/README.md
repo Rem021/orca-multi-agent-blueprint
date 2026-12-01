@@ -1,50 +1,86 @@
 # Workspace Ops Radar (Orca Plugin)
 
-An official Orca `trusted-worker` + HTML sidebar dashboard plugin bundled inside `orca-multi-agent-blueprint`. It unifies real-time multi-agent workspace telemetry, reversible TTL cleanup visibility, storage top offenders, Orca Bots (`Ram`) alert feedback, and Blueprint health checks in one panel.
+A `trusted-worker` Orca plugin with an HTML sidebar panel, bundled in `orca-multi-agent-blueprint`.
+It watches a multi-agent Mac workspace — reversible TTL cleanup, disk space, live agents,
+orchestration workers, background jobs — and hands problems to an Orca Bot whose answers come
+back into the panel.
 
-## What it shows & does
+## The panel
 
-1. **Overview & Countdowns (`总览`)**
-   - Live countdowns for both **`agent-governor` GC** (reads `~/.orca/backup-config.env` + `Codex Storage/status/.agent-gc.stamp`, default 4h interval) and **Orca Workspace Cleanup** (hourly worktree evaluation).
-   - Workspace APFS disk usage gauge + 24h / 7d reclamation metrics + **7-day SVG bar trend chart** parsed from `agent-hygiene.log`.
-   - One-click **Preview / Daily / Session-end / Deep GC** (all strictly enforced by `agent-governor`'s 5 safety gates, moving to `~/.Trash` with restore receipts).
-   - Live status bar indicator (`Ops · 3h 18m` / warning / critical badge).
-2. **Cleanup History & Undo (`清理记录`)**
-   - Parses `~/.Trash/agent-governor-*/**/manifest.json` batches, highlighting total files, category breakdown, and the **largest cleaned file/directory** per batch.
-   - **Preview Restore** and **Two-step Undo / Restore** (`agent-governor restore`).
-   - Orca built-in worktree cleanup run history and rule preview.
-3. **Storage Top Offenders & Triage (`空间大户`)**
-   - Ranks largest folders across grandfathered `work/*` (`agent-governor triage`), stranded worktree `work/` trees, worktree sizes (`orca workspace cleanup preview`), reclaimable GC candidates, `AI/Data`, and `~/Library/Developer/Xcode/DerivedData`.
-   - Search & category filter chips, one-click **`.keep` pin / unpin** protection, and direct **Open Workspace** jump.
-4. **Bots & Live Monitoring (`Bots & 实时`)**
-   - Displays Orca Bots (e.g. `Ram`) status, recent chats, and dispatch history.
-   - **Alert Engine + Bot Feedback Loop**: automatically detects low disk, failed/stale backups, `doctor.py` attention items, agents stuck waiting/blocked, GC spikes, and leftover ephemeral simulators; supports desktop notifications, one-click **"Ask Ram to analyze & report back"** (`orca orchestration send --to bot:Ram --type handoff`), and optional deduplicated auto-handoff for critical alerts (6-hour cooldown per fingerprint).
-   - Real-time workspace agent radar (`agent.status.changed` event-driven) + on-demand **`orca diagnostics memory`** CPU/RAM breakdown + simulator lease & QEMU process check.
-5. **Health, Backups & Token Radar (`健康体检`)**
-   - All 8 Blueprint LaunchAgent status cards (`agent-hygiene`, `backup-hot`, `backup-projects`, `backup-media`, `icloud-package`, `maintenance`, `restore-drill`, `volume-guard`).
-   - `doctor.py` health summary and `agent-governor audit` **startup context token budget** (global rules sync, `SKILL.md` frontmatter tokens, MCP counts, flagged projects).
+One calm home page answers "is everything fine, and what needs me?"; details open as pages
+(slide in, Esc or ‹ to go back).
 
-## Load into Orca (Local Development)
+| Home section | What it shows | One-tap actions |
+| --- | --- | --- |
+| Status | A one-line verdict (all good / N things need you / N critical), next cleanup, last update | Refresh, settings |
+| Needs you | Critical alerts, new Bot replies, agents waiting on you, other warnings | **Go** (focuses the exact terminal pane), hand to the Bot, dismiss for 24 h, mute until it changes |
+| Cleanup | Countdown to the next `agent-governor` run, what the next run will clear, Orca worktree cleanup, history | **Clean now** (to Trash, with an **Undo** toast), preview, session-end or deep cleanup |
+| Space | Free space with a capacity bar (hatched = reclaimable), 7-day free-space trend and forecast, top folders | Opens the full ranking |
+| Agents | Running / waiting / blocked counts, busy workspaces, orchestration workers that exited without reporting | Click a row to jump to it |
+| Bot | Where messages go (with automatic fallback), the Bot's latest analysis, a composer | Ask the Bot anything about the workspace |
+| System | LaunchAgent jobs, `doctor.py`, startup-context token budget, test devices | Opens the details |
+
+Pages: **Cleanup** (Trash receipts with per-batch undo, scheduled-run chart and log, worktrees to
+retire with safe archiving), **Space** (search, category filters, `.keep` protection, archive),
+**Agents** (all workspaces, on-demand memory/CPU sampling, orchestration workers), **Bot**
+(chat routing, auto-handoff mode, every reply, send log), **System** (jobs, doctor, token audit,
+muted alerts) and **Settings**.
+
+Settings apply as you change them. The cleanup plan (interval, `_scratch` / `_tests` /
+DerivedData / cache / temp TTLs, minimum idle time, Xcode and simulator sweeps) is written to
+`~/.orca/hygiene.env`, which the hourly hygiene job and manual cleanups both read. Alert
+thresholds, desktop notifications, **quiet hours** (no notifications or auto-handoffs; sent once
+the window ends) and the refresh interval live in the plugin's own settings and storage.
+
+## Bot feedback loop
+
+1. Alerts go to the Bot automatically (critical only by default, at most once per issue per
+   6 hours) or by hand; you can also type a question.
+2. If the Home chat is out of quota or failing, the message goes to another open chat,
+   preferring a different model, or to a new chat.
+3. Each handoff carries a marker (`ops-radar#<id>`). The worker reads the chat back
+   (`orca agent read`) and, once the Bot's turn is done, shows its final answer under
+   **Needs you** with a desktop notification. The Bot is told not to reply to the plugin.
+
+## How it works
+
+- **Worker** (`src/worker.ts`): collectors in `src/collectors.ts` (subprocesses via `execFile`
+  with argument arrays and timeouts), pure logic in `src/core.ts`, the shared contract in
+  `src/protocol.ts`. Fast telemetry and gc previews run in the action queue; the ~20 s storage
+  scan and the health checks run in a background lane so button presses never wait on them.
+  Snapshots are deduplicated, kept well under Orca's 256 KiB post limit (Trash batch items load
+  on demand), and re-sent every 2 minutes as a heartbeat.
+- **Panel** (`panel/`): plain ES modules, no build step and no network. `lib/vdom.js` is a small
+  keyed virtual DOM: updates patch only what changed (no flicker, focus and scroll are kept),
+  with enter/leave and reorder animations. `lib/model.js` derives everything the views show;
+  `views/` holds the home page, the detail pages, settings and shared UI. Colours come from
+  Orca's theme variables, so light, dark and custom themes all work.
+- Nothing is deleted outright: cleanups move files to the Trash with a manifest that **Undo**
+  restores; archiving writes a Git bundle and snapshot into `AI/Archive/` and keeps the worktree;
+  `.keep` toggles are limited to `work/` subfolders, `AI/Data` and DerivedData.
+
+## Load into Orca (local development)
 
 ```bash
-# 1. Generate Orca plugin typings (if not already present)
-orca plugin types /path/to/orca-multi-agent-blueprint/plugins/workspace-ops
-
-# 2. Inspect requested capabilities before approving
-orca plugin inspect /path/to/orca-multi-agent-blueprint/plugins/workspace-ops --json
-
-# 3. Load into Orca (Orca prints the exact --approve fingerprint on first load)
-orca plugin dev load /path/to/orca-multi-agent-blueprint/plugins/workspace-ops
-
-# 4. Open the sidebar panel
+orca plugin types plugins/workspace-ops          # typings for the editor and tsc
+orca plugin inspect plugins/workspace-ops --json  # what it contributes and the access it asks for
+orca plugin dev load plugins/workspace-ops        # prints the --approve fingerprint on first load
 orca plugin open local.workspace-ops-radar --panel ops-radar
 ```
 
-## Verify & Test
+Requested access: `workspace:read`, `workspace:write` (open workspaces, focus terminals),
+`agent:read`, `notifications:show`, `storage:own`, `settings:own`.
+
+## Verify & test
 
 ```bash
 cd plugins/workspace-ops
 orca plugin validate . --json
-orca plugin test . --json
+orca plugin test . --json                          # worker, core logic and panel view model
 orca plugin check . --json
+npx -p typescript@5.8 tsc -p . --noEmit            # worker types
+npx -p typescript@5.8 tsc -p tsconfig.panel.json   # panel JS, checked against src/protocol.ts
 ```
+
+The blueprint's Python suite (`tests/test_workspace_ops_plugin.py`) also checks the manifest,
+that every panel module imports only existing relative files, and the syntax of each module.

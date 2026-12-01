@@ -2,5 +2,8 @@
   "extends": "./.orca/types/tsconfig.json",
   "include": [
     "src/**/*.ts"
-  ]
+  ],
+  "compilerOptions": {
+    "allowJs": true
+  }
 }

@@ -18,7 +18,9 @@ import {
   parseHygieneLog,
   sanitizeArchiveTopic,
   upsertEnvKeys,
-  type TriageRaw
+  type ConversationEntry,
+  type TriageRaw,
+  type WorkerListRow
 } from './core.ts'
 import type {
   AuditProjectSummary,
@@ -162,8 +164,21 @@ export interface OpsCollector {
       chatId?: string | null
       newChat?: boolean
     }
-  ): Promise<{ ok: boolean; error: string | null }>
+  ): Promise<{ ok: boolean; error: string | null; chatId?: string | null }>
   checkChatFailed?(env: ResolvedEnv, chatId: string, sinceMs: number): Promise<boolean>
+  /** Newest entries of a chat (`orca agent read`), used to read a Bot's answer back. */
+  readConversation?(env: ResolvedEnv, chatId: string): Promise<ConversationRead | null>
+  /** Supervised orchestration workers (`orca orchestration worker-list`). */
+  collectOrchestration?(env: ResolvedEnv): Promise<OrchestrationTelemetry>
+}
+
+export type ConversationRead = { state: string | null; entries: ConversationEntry[] }
+
+export type OrchestrationTelemetry = {
+  active: number
+  reclaimable: number
+  rows: WorkerListRow[]
+  error: string | null
 }
 
 const LOG_TAIL_BYTES = 256 * 1024
@@ -171,7 +186,12 @@ const chatAgentCache = new Map<string, string | null>()
 
 function formatChatDisplayTitle(rawTitle: string | null | undefined, home: boolean, agent: string | null, id: string): string {
   if (home) return '主聊天'
-  const trimmed = String(rawTitle ?? '').trim()
+  let trimmed = String(rawTitle ?? '').replace(/^[\s─━—-]+/, '').trim()
+  // Orca titles a chat from its first message; ours start with a "From: PLUGIN:… Subject: …" header.
+  if (/^from:/i.test(trimmed)) {
+    const subject = /subject:\s*(.+)$/im.exec(trimmed)
+    trimmed = subject ? subject[1].replace(/^\[Ops Radar\]\s*/, '').trim() : 'Ops Radar'
+  }
   if (trimmed && trimmed !== 'Home') return trimmed
   if (agent) {
     const cap = agent.charAt(0).toUpperCase() + agent.slice(1)
@@ -384,6 +404,20 @@ export async function resolveEnvironment(fallbackGcIntervalHours = 4): Promise<R
     doctorScript,
     childEnv
   }
+}
+
+/** The chat a send landed in, when Orca's receipt names it (a `--chat new` handoff needs it). */
+function findChatId(value: unknown, depth = 0): string | null {
+  if (!value || typeof value !== 'object' || depth > 4) return null
+  const obj = value as Record<string, unknown>
+  for (const key of ['chatId', 'chat_id']) {
+    if (typeof obj[key] === 'string' && obj[key]) return obj[key] as string
+  }
+  for (const v of Object.values(obj)) {
+    const found = findChatId(v, depth + 1)
+    if (found) return found
+  }
+  return null
 }
 
 function parseJsonSafe<T>(raw: string): T | null {
@@ -1496,7 +1530,7 @@ export function createNodeCollector(): OpsCollector {
         chatId?: string | null
         newChat?: boolean
       }
-    ): Promise<{ ok: boolean; error: string | null }> {
+    ): Promise<{ ok: boolean; error: string | null; chatId?: string | null }> {
       const cleanName = params.botName.trim()
       if (!cleanName || /[\s/\\]/.test(cleanName)) {
         return { ok: false, error: 'invalid_bot_name' }
@@ -1520,10 +1554,13 @@ export function createNodeCollector(): OpsCollector {
       const chatTarget = params.newChat ? 'new' : params.chatId || null
       if (chatTarget) args.push('--chat', chatTarget)
       const res = await runExec(env.orcaBin, args, env.childEnv, 25_000)
+      const trimmed = res.stdout.trim()
       const firstJsonLine = res.stdout.split(/\r?\n/).find((l) => l.trim().startsWith('{')) ?? ''
-      const parsed = firstJsonLine
-        ? parseJsonSafe<{ ok?: boolean; error?: { code?: string; message?: string } | string }>(firstJsonLine)
-        : null
+      const parsed =
+        parseJsonSafe<{ ok?: boolean; error?: { code?: string; message?: string } | string }>(trimmed) ??
+        (firstJsonLine
+          ? parseJsonSafe<{ ok?: boolean; error?: { code?: string; message?: string } | string }>(firstJsonLine)
+          : null)
       if (parsed && parsed.ok === false) {
         const msg =
           typeof parsed.error === 'string'
@@ -1534,7 +1571,67 @@ export function createNodeCollector(): OpsCollector {
       if (res.rc !== 0) {
         return { ok: false, error: res.stderr.trim() || `bot_send_exit_${res.rc}` }
       }
-      return { ok: true, error: null }
+      return { ok: true, error: null, chatId: findChatId(parsed) }
+    },
+
+    async readConversation(env: ResolvedEnv, chatId: string): Promise<ConversationRead | null> {
+      if (!/^[A-Za-z0-9_:-]{6,80}$/.test(chatId)) return null
+      const res = await runExec(env.orcaBin, ['agent', 'read', chatId, '--limit', '100', '--json'], env.childEnv, 12_000)
+      if (res.rc !== 0 || !res.stdout.trim()) return null
+      const parsed = parseJsonSafe<{ result?: { state?: string | null; entries?: ConversationEntry[] } }>(res.stdout)
+      const entries = Array.isArray(parsed?.result?.entries) ? parsed!.result!.entries! : []
+      return {
+        state: typeof parsed?.result?.state === 'string' ? parsed.result.state : null,
+        entries: entries.map((e) => ({
+          kind: typeof e?.kind === 'string' ? e.kind : null,
+          role: typeof e?.role === 'string' ? e.role : null,
+          text: typeof e?.text === 'string' ? e.text.slice(0, 12_000) : null
+        }))
+      }
+    },
+
+    async collectOrchestration(env: ResolvedEnv): Promise<OrchestrationTelemetry> {
+      type RawRow = {
+        dispatchId?: string
+        taskId?: string
+        state?: string
+        outcome?: string | null
+        liveness?: string | null
+        terminalState?: string | null
+        workspace?: string | null
+      }
+      const list = async (extra: string[]) => {
+        const res = await runExec(
+          env.orcaBin,
+          ['orchestration', 'worker-list', '--json', '--limit', '100', ...extra],
+          env.childEnv,
+          15_000
+        )
+        if (res.rc !== 0) return { rows: [] as RawRow[], error: res.stderr.trim() || `worker_list_exit_${res.rc}` }
+        const parsed = parseJsonSafe<{ ok?: boolean; result?: { workers?: RawRow[] } }>(res.stdout)
+        if (!parsed || parsed.ok === false) return { rows: [] as RawRow[], error: 'worker_list_unreadable' }
+        return { rows: parsed.result?.workers ?? [], error: null }
+      }
+      const [recent, active, reclaimable] = await Promise.all([
+        list([]),
+        list(['--terminal-state', 'active']),
+        list(['--terminal-state', 'reclaimable'])
+      ])
+      const rows: WorkerListRow[] = recent.rows.map((r) => ({
+        dispatchId: String(r.dispatchId ?? ''),
+        taskId: String(r.taskId ?? ''),
+        state: String(r.state ?? ''),
+        outcome: typeof r.outcome === 'string' ? r.outcome : null,
+        liveness: typeof r.liveness === 'string' ? r.liveness : null,
+        terminalState: typeof r.terminalState === 'string' ? r.terminalState : null,
+        workspace: typeof r.workspace === 'string' ? r.workspace : null
+      }))
+      return {
+        active: active.rows.length,
+        reclaimable: reclaimable.rows.length,
+        rows,
+        error: recent.error
+      }
     },
 
     async checkChatFailed(env: ResolvedEnv, chatId: string, sinceMs: number): Promise<boolean> {

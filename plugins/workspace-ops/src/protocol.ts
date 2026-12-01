@@ -5,6 +5,14 @@ export type AlertSeverity = 'critical' | 'warning' | 'info'
 export type RefreshScope = 'fast' | 'gc' | 'storage' | 'memory' | 'health' | 'all'
 export type GcMode = 'daily' | 'session-end' | 'deep'
 
+/** Local-time window (minutes after midnight) in which desktop notifications and automatic Bot
+ *  handoffs are held back; alerts stay in the panel and fire once the window ends. */
+export type QuietHours = {
+  enabled: boolean
+  start: number
+  end: number
+}
+
 export type OpsSettings = {
   botName: string
   botChatId: string // 'auto' | 'home' | 'new' | <chatId>
@@ -15,6 +23,7 @@ export type OpsSettings = {
   gcSpikeGiB: number
   gcIntervalHours: number
   autoRefreshSeconds: number
+  quietHours: QuietHours
 }
 
 export type HygieneConfig = {
@@ -113,7 +122,9 @@ export type TrashBatch = {
   totalBytes: number
   largestItem: TrashItem | null
   categories: GcCategoryStat[]
+  /** Largest items only in panel pushes; `ops.batchItems` returns the full list on demand. */
   items: TrashItem[]
+  itemsTruncated?: boolean
 }
 
 export type OrcaCleanupRow = {
@@ -207,6 +218,8 @@ export type BotInfo = {
   specialty: string
   chatCount: number
   chats: BotChatSummary[]
+  /** The bot's own folder workspace, where its chats open. */
+  workspaceId?: string | null
 }
 
 export type LiveWorkspaceState = 'working' | 'waiting' | 'blocked' | 'done' | 'active' | 'inactive'
@@ -230,6 +243,9 @@ export type LiveWorkspace = {
   waitingMinutes: number | null
   memoryBytes: number | null
   cpuPct: number | null
+  /** Terminal of the agent that last reported a status (from `agent.status.changed`), so the panel
+   *  can focus the exact pane that needs the user instead of just opening the workspace. */
+  terminalId: string | null
 }
 
 export type MemoryWorktreeStat = {
@@ -318,7 +334,7 @@ export type OpsAlert = {
   id: string
   fingerprint: string
   severity: AlertSeverity
-  category: 'disk' | 'backup' | 'cleanup' | 'agent' | 'device' | 'doctor' | 'audit'
+  category: 'disk' | 'backup' | 'cleanup' | 'agent' | 'device' | 'doctor' | 'audit' | 'orchestration'
   title: string
   detail: string
   metric: string | null
@@ -333,6 +349,7 @@ export type BotDispatchRecord = {
   id: string
   at: number
   botName: string
+  chatId?: string | null
   chatTitle?: string | null
   fallbackFromHome?: boolean
   mode: 'handoff' | 'status'
@@ -343,10 +360,60 @@ export type BotDispatchRecord = {
   error: string | null
 }
 
+/** A Bot's answer to one of our handoffs, read back from its chat so the user sees it here. */
+export type BotReply = {
+  id: string // the dispatch id; also the marker written into the handoff body
+  sentAt: number
+  repliedAt: number | null
+  botName: string
+  chatId: string | null
+  chatTitle: string | null
+  subject: string
+  alertCount: number
+  auto: boolean
+  status: 'pending' | 'ready' | 'expired'
+  text: string
+  seen: boolean
+}
+
+export type DiskTrendPoint = { t: number; freePct: number }
+
+export type DiskTrend = {
+  /** Downsampled free-space samples for the sparkline, oldest first. */
+  points: DiskTrendPoint[]
+  /** Free-space change in percentage points per day; negative means the disk is filling up. */
+  ratePctPerDay: number | null
+  /** Days until free space crosses the warning threshold at the current rate; null when stable. */
+  daysToWarn: number | null
+  sampleHours: number
+}
+
+export type StalledWorker = {
+  dispatchId: string
+  taskId: string
+  state: string
+  workspaceId: string | null
+  workspaceName: string
+  path: string
+}
+
+export type OrchestrationSummary = {
+  checkedAt: number | null
+  active: number
+  reclaimable: number
+  /** Supervised workers whose process exited while their task is still open. */
+  stalled: StalledWorker[]
+  error: string | null
+}
+
+export type MutedAlert = { fingerprint: string; title: string; at: number; missingSince?: number | null }
+
 export type ActionNotice = {
   tone: 'success' | 'warning' | 'danger' | 'info'
   message: string
   at: number
+  /** Optional one-click follow-up shown on the toast, e.g. undo the cleanup that just ran. */
+  undo?: { kind: 'restore'; manifestPath: string } | null
 }
 
 export type OpsSnapshot = {
@@ -366,6 +433,7 @@ export type OpsSnapshot = {
     trashBatches: number
   }
   disk: DiskStatus | null
+  diskTrend: DiskTrend
   cleanup: {
     governor: {
       lastRunAt: number | null
@@ -410,6 +478,7 @@ export type OpsSnapshot = {
       runningQemu: QemuProc[]
       activeLeases: SimLease[]
     }
+    orchestration: OrchestrationSummary
   }
   health: {
     jobs: LaunchJobStatus[]
@@ -417,6 +486,8 @@ export type OpsSnapshot = {
     audit: AuditSummary
   }
   alerts: OpsAlert[]
+  mutedAlerts: MutedAlert[]
+  replies: BotReply[]
   botDispatchHistory: BotDispatchRecord[]
   archiveHistory: ArchiveRecord[]
   busyActions: string[]
@@ -432,6 +503,13 @@ declare module 'orca' {
     'ops.toggleKeep': { input: { path: string; keep: boolean }; output: OpsSnapshot }
     'ops.archiveWorktree': { input: { path: string; topic?: string }; output: OpsSnapshot }
     'ops.openWorkspace': { input: { workspaceId: string }; output: { opened: boolean } }
+    'ops.focusWorkspace': {
+      input: { workspaceId: string; terminalId?: string | null }
+      output: { focused: boolean; via: 'terminal' | 'workspace' | 'none' }
+    }
+    'ops.batchItems': { input: { id: string }; output: { items: TrashItem[] } }
+    'ops.markRepliesSeen': { input: { ids?: string[] }; output: OpsSnapshot }
+    'ops.muteAlert': { input: { fingerprint: string; muted: boolean; title?: string }; output: OpsSnapshot }
     'ops.runOrcaCleanup': { input: { apply: boolean }; output: OpsSnapshot }
     'ops.escalateBot': {
       input: {
@@ -445,7 +523,7 @@ declare module 'orca' {
       output: OpsSnapshot
     }
     'ops.updateSetting': {
-      input: { key: keyof OpsSettings; value: string | number | boolean }
+      input: { key: Exclude<keyof OpsSettings, 'quietHours'>; value: string | number | boolean }
       output: OpsSnapshot
     }
     'ops.updateSettings': {

@@ -8,6 +8,8 @@ import type {
   DoctorSummary,
   GcCategoryStat,
   GcMode,
+  DiskTrend,
+  DiskTrendPoint,
   GcReportSummary,
   HygieneConfig,
   HygieneLogRun,
@@ -18,7 +20,9 @@ import type {
   OpsSnapshot,
   OrcaCleanupPreview,
   QemuProc,
+  QuietHours,
   SimDevice,
+  StalledWorker,
   StorageOffender,
   TrashBatch,
   TrendDay
@@ -477,9 +481,15 @@ export function evaluateAlerts(params: {
   nowMs: number
   dismissedFingerprints: Set<string>
   escalatedMap: Record<string, number>
+  /** Alerts the user silenced until their fingerprint changes; they are left out entirely. */
+  mutedFingerprints?: Set<string>
+  stalledWorkers?: StalledWorker[]
 }): OpsAlert[] {
   const alerts: OpsAlert[] = []
+  const seen = new Set<string>()
   const push = (a: Omit<OpsAlert, 'id' | 'dismissed' | 'escalatedAt'>) => {
+    if (params.mutedFingerprints?.has(a.fingerprint) || seen.has(a.fingerprint)) return
+    seen.add(a.fingerprint)
     alerts.push({
       ...a,
       id: a.fingerprint,
@@ -598,6 +608,21 @@ export function evaluateAlerts(params: {
     }
   }
 
+  // 4b. Orchestration workers whose process exited while their task is still open
+  for (const w of params.stalledWorkers ?? []) {
+    push({
+      fingerprint: `worker-stalled:${w.dispatchId}`,
+      severity: 'warning',
+      category: 'orchestration',
+      title: '编排 Worker 已退出但没有汇报',
+      detail: `${w.workspaceName || w.path || w.taskId} 的任务仍是 ${w.state}，worker 进程已结束`,
+      metric: w.state,
+      workspaceId: w.workspaceId,
+      path: w.path || null,
+      suggestedAction: '打开工作区查看 worker 输出，或由协调者用 worker-start --retry-of 重派'
+    })
+  }
+
   // 5. Ephemeral simulators / QEMU leftovers
   if (params.ephemeralSimulators.length > 0) {
     push({
@@ -689,13 +714,18 @@ export function buildBotEscalationBrief(params: {
   alerts: OpsAlert[]
   snapshot: Pick<OpsSnapshot, 'disk' | 'cleanup' | 'storage' | 'health' | 'live'>
   customNote?: string
+  /** Written into the body so the worker can find the Bot's answer to exactly this handoff. */
+  dispatchId?: string
 }): { subject: string; body: string } {
   const active = params.alerts.filter((a) => !a.dismissed)
   const critCount = active.filter((a) => a.severity === 'critical').length
   const warnCount = active.filter((a) => a.severity === 'warning').length
 
-  const subject =
-    active.length === 1
+  const note = params.customNote?.trim() ?? ''
+  const noteHead = note.replace(/\s+/g, ' ').slice(0, 48)
+  const subject = note
+    ? `[Ops Radar] 主人提问：${noteHead}${note.length > 48 ? '…' : ''}`
+    : active.length === 1
       ? `[Ops Radar] ${active[0].title}`
       : critCount > 0
         ? `[Ops Radar] 发现 ${critCount} 项紧急告警 / ${warnCount} 项提醒，请结合项目进度反馈`
@@ -756,8 +786,224 @@ export function buildBotEscalationBrief(params: {
     '',
     '请回复主人：1）哪些需要立刻拍板或处理；2）哪些空间大户属于仍在进行中的项目、哪些可以安全归档或清理；3）是否需要派 worker 修复。'
   )
+  lines.push(
+    '',
+    '回复方式：直接在本聊天里写出最终结论即可。Ops Radar 面板会自动读取你在这条消息之后的最后一条回复并展示给主人，插件没有收件箱，不要用 orchestration reply 回信给插件。'
+  )
+  if (params.dispatchId) lines.push(`（${replyMarker(params.dispatchId)}）`)
 
   return { subject, body: lines.join('\n') }
+}
+
+/** Marker that ties a handoff message to the Bot's later answer in the same chat. */
+export function replyMarker(dispatchId: string): string {
+  return `ops-radar#${dispatchId}`
+}
+
+export type ConversationEntry = { kind?: string | null; role?: string | null; text?: string | null }
+
+const PLUGIN_SENDER_TAG = 'WORKSPACE-OPS-RADAR'
+
+/** Messages Orca injects into a chat (mail headers, resume prompts) rather than a person typing. */
+function isInjectedUserMessage(text: string): boolean {
+  const t = text.trimStart()
+  return /^[─━—-]{2,}\s*From:/i.test(t) || /^From:/i.test(t) || /^Continue where you left off/i.test(t)
+}
+
+/** True when one of the user messages carries this handoff's marker. */
+export function conversationHasMarker(entries: ConversationEntry[], marker: string): boolean {
+  return entries.some((e) => e.kind === 'message' && e.role === 'user' && String(e.text ?? '').includes(marker))
+}
+
+/**
+ * Find the Bot's final answer to one handoff in its conversation (`orca agent read` entries).
+ * The answer is the last assistant message after the user message carrying our marker, up to the
+ * next thing a person typed in that chat (a later question gets its own answer). It counts as
+ * ready once the chat's turn is done, or once a person has moved on to something else.
+ * A Bot that answered only through tools (no text) is reported ready with empty text.
+ */
+export function extractBotReply(
+  entries: ConversationEntry[],
+  marker: string,
+  state: string | null | undefined
+): { status: 'pending' | 'ready' | 'missing'; text: string } {
+  const isUser = (e: ConversationEntry) => e.kind === 'message' && e.role === 'user'
+  let anchor = -1
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (isUser(entries[i]) && String(entries[i].text ?? '').includes(marker)) {
+      anchor = i
+      break
+    }
+  }
+  if (anchor < 0) {
+    // Older handoffs carry no marker: fall back to the newest message this plugin sent.
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (isUser(entries[i]) && String(entries[i].text ?? '').toUpperCase().includes(PLUGIN_SENDER_TAG)) {
+        anchor = i
+        break
+      }
+    }
+  }
+  if (anchor < 0) return { status: 'missing', text: '' }
+
+  let reply = ''
+  let activity = false
+  let movedOn = false
+  for (let i = anchor + 1; i < entries.length; i += 1) {
+    const e = entries[i]
+    if (isUser(e)) {
+      // A person asking something else ends this handoff's answer, once there is one.
+      if (reply && !isInjectedUserMessage(String(e.text ?? ''))) {
+        movedOn = true
+        break
+      }
+      continue
+    }
+    if (e.kind === 'message' && e.role === 'assistant') {
+      activity = true
+      const text = cleanBotReplyText(String(e.text ?? ''))
+      if (text) reply = text
+    } else if (e.kind) {
+      activity = true
+    }
+  }
+  if (movedOn) return { status: 'ready', text: reply }
+  if (state !== 'done') return { status: 'pending', text: reply }
+  if (reply) return { status: 'ready', text: reply }
+  return activity ? { status: 'ready', text: '' } : { status: 'pending', text: '' }
+}
+
+export function cleanBotReplyText(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim() !== 'NO_REPLY')
+    .join('\n')
+    .trim()
+}
+
+export const DEFAULT_QUIET_HOURS: QuietHours = { enabled: false, start: 23 * 60, end: 8 * 60 }
+
+export function normalizeQuietHours(raw: unknown): QuietHours {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof QuietHours, unknown>>
+  const minute = (v: unknown, def: number) => {
+    const n = typeof v === 'number' ? v : Number(v)
+    return Number.isFinite(n) ? Math.max(0, Math.min(1439, Math.round(n))) : def
+  }
+  return {
+    enabled: src.enabled === true,
+    start: minute(src.start, DEFAULT_QUIET_HOURS.start),
+    end: minute(src.end, DEFAULT_QUIET_HOURS.end)
+  }
+}
+
+/** True while the local time is inside the quiet window (which may wrap past midnight). */
+export function isQuietTime(quiet: QuietHours | null | undefined, at: Date): boolean {
+  if (!quiet?.enabled || quiet.start === quiet.end) return false
+  const m = at.getHours() * 60 + at.getMinutes()
+  return quiet.start < quiet.end ? m >= quiet.start && m < quiet.end : m >= quiet.start || m < quiet.end
+}
+
+export type DiskSample = { t: number; freePct: number; availBytes: number; totalBytes: number }
+
+const DISK_SAMPLE_GAP_MS = 15 * MIN_MS
+const DISK_SAMPLE_KEEP_MS = 7 * DAY_MS
+const DISK_TREND_WINDOW_MS = 3 * DAY_MS
+const DISK_TREND_MIN_SPAN_MS = 6 * HOUR_MS
+const DISK_SPARK_BUCKETS = 84
+
+/** Keep at most one sample per 15 minutes for 7 days; samples inside the gap are skipped. */
+export function appendDiskSample(samples: DiskSample[], next: DiskSample): DiskSample[] {
+  if (!Number.isFinite(next.freePct) || !Number.isFinite(next.t)) return samples
+  const kept = samples.filter((s) => next.t - s.t < DISK_SAMPLE_KEEP_MS && s.t <= next.t)
+  const last = kept[kept.length - 1]
+  if (last && next.t - last.t < DISK_SAMPLE_GAP_MS) return kept
+  kept.push(next)
+  return kept
+}
+
+/** Least-squares slope of free space over the last 3 days, plus a downsampled 7-day sparkline. */
+export function computeDiskTrend(samples: DiskSample[], warnPct: number, nowMs: number): DiskTrend {
+  const recent = samples.filter((s) => nowMs - s.t <= DISK_SAMPLE_KEEP_MS).sort((a, b) => a.t - b.t)
+  const bucketMs = DISK_SAMPLE_KEEP_MS / DISK_SPARK_BUCKETS
+  const buckets = new Map<number, DiskTrendPoint>()
+  for (const s of recent) {
+    buckets.set(Math.floor((nowMs - s.t) / bucketMs), { t: s.t, freePct: Math.round(s.freePct * 100) / 100 })
+  }
+  const points = [...buckets.values()].sort((a, b) => a.t - b.t)
+
+  const windowed = recent.filter((s) => nowMs - s.t <= DISK_TREND_WINDOW_MS)
+  const spanMs = windowed.length > 1 ? windowed[windowed.length - 1].t - windowed[0].t : 0
+  if (windowed.length < 4 || spanMs < DISK_TREND_MIN_SPAN_MS) {
+    return { points, ratePctPerDay: null, daysToWarn: null, sampleHours: Math.round(spanMs / HOUR_MS) }
+  }
+  const t0 = windowed[0].t
+  const xs = windowed.map((s) => (s.t - t0) / DAY_MS)
+  const ys = windowed.map((s) => s.freePct)
+  const n = xs.length
+  const mx = xs.reduce((a, b) => a + b, 0) / n
+  const my = ys.reduce((a, b) => a + b, 0) / n
+  let num = 0
+  let den = 0
+  for (let i = 0; i < n; i += 1) {
+    num += (xs[i] - mx) * (ys[i] - my)
+    den += (xs[i] - mx) ** 2
+  }
+  const slope = den > 0 ? num / den : 0
+  const current = ys[n - 1]
+  let daysToWarn: number | null = null
+  if (slope < -0.05 && current > warnPct) {
+    const days = (current - warnPct) / -slope
+    daysToWarn = days <= 365 ? Math.max(0, Math.round(days * 10) / 10) : null
+  }
+  return {
+    points,
+    ratePctPerDay: Math.round(slope * 100) / 100,
+    daysToWarn,
+    sampleHours: Math.round(spanMs / HOUR_MS)
+  }
+}
+
+export type WorkerListRow = {
+  dispatchId: string
+  taskId: string
+  state: string
+  outcome: string | null
+  liveness: string | null
+  terminalState: string | null
+  workspace: string | null
+}
+
+const SETTLED_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'cancelled', 'canceled', 'abandoned'])
+
+/** Workers Orca still counts as open (task not settled) although their process has exited. */
+export function findStalledWorkers(
+  rows: WorkerListRow[],
+  resolveWorkspace: (raw: string) => { id: string | null; name: string; path: string }
+): StalledWorker[] {
+  return rows
+    .filter((r) => r.liveness === 'exited' && r.state && !SETTLED_WORKER_STATES.has(r.state))
+    .slice(0, 8)
+    .map((r) => {
+      const ws = resolveWorkspace(r.workspace ?? '')
+      return {
+        dispatchId: r.dispatchId,
+        taskId: r.taskId,
+        state: r.outcome ? `${r.state}/${r.outcome}` : r.state,
+        workspaceId: ws.id,
+        workspaceName: ws.name,
+        path: ws.path
+      }
+    })
+}
+
+/** Panel pushes carry only each batch's largest items; the full list is fetched on demand. */
+export function compactTrashBatches(batches: TrashBatch[], maxItems = 6): TrashBatch[] {
+  return batches.map((b) => {
+    if (b.items.length <= maxItems) return b
+    const items = [...b.items].sort((x, y) => y.sizeBytes - x.sizeBytes).slice(0, maxItems)
+    return { ...b, items, itemsTruncated: true }
+  })
 }
 
 export function buildStatusBarState(snapshot: OpsSnapshot, nowMs: number): {
