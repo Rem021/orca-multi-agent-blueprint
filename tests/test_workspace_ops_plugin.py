@@ -82,6 +82,50 @@ class WorkspaceOpsPluginTests(unittest.TestCase):
                 self.assertTrue(target.is_file(), f"{rel} imports missing file {spec!r}")
                 self.assertTrue(PANEL_DIR.resolve() in target.parents, f"{rel} imports {spec!r} outside panel/")
 
+    def test_concurrent_archives_and_invalid_git_status(self) -> None:
+        node = shutil.which("node")
+        if not node or subprocess.run([node, "-p", "Boolean(process.features.typescript)"],
+                                      capture_output=True, text=True).stdout.strip() != "true":
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "AI/Orca/Worktrees/demo"
+            wt.mkdir(parents=True)
+            subprocess.run(["git", "init", "-qb", "fix.v2", str(wt)], check=True)
+            subprocess.run(["git", "-C", str(wt), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+            (wt / "draft.txt").write_text("uncommitted")
+            script = """
+                import {createNodeCollector} from './src/collectors.ts'
+                const [workspaceRoot, worktree, count] = process.argv.slice(1)
+                const env = {workspaceRoot, homeDir: workspaceRoot, childEnv: process.env}
+                const collector = createNodeCollector()
+                const jobs = Array.from({length: Number(count)}, () => collector.archiveWorktree(env, worktree))
+                console.log(JSON.stringify(await Promise.all(jobs)))
+            """
+
+            def archive(count):
+                result = subprocess.run([node, "--input-type=module", "-e", script, str(root), str(wt), str(count)],
+                                        cwd=PLUGIN_DIR, capture_output=True, text=True, timeout=30, check=True)
+                return json.loads(result.stdout)
+
+            copies = archive(3)
+            self.assertEqual(len({item["archiveDir"] for item in copies}), 3)
+            for item in copies:
+                self.assertTrue(item["ok"], item)
+                dest = Path(item["archiveDir"])
+                receipt = json.loads((dest / "archive-receipt.json").read_text())
+                self.assertEqual(receipt["branch"], "fix.v2")
+                subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=dest,
+                               check=True, capture_output=True)
+                listing = subprocess.check_output(["tar", "-tzf", str(dest / "worktree-snapshot.tar.gz")], text=True)
+                self.assertIn("demo/draft.txt", listing.splitlines())
+
+            (wt / ".git/index").write_bytes(b"invalid index")
+            failed, = archive(1)
+            self.assertFalse(failed["ok"])
+            self.assertIn("git status", failed["message"])
+
     def test_panel_js_syntax_when_node_available(self) -> None:
         node = shutil.which("node")
         if not node:

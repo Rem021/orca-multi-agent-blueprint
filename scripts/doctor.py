@@ -26,7 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / 'scripts'))
 from sync_profiles import (  # noqa: E402
     ANTIGRAVITY_GUARD_MATCHER, CLAUDE_AGENTS_MD_PLUGIN, CLAUDE_GUARD_MATCHER,
     CLAUDE_INSTRUCTION_FILES_MODE, CLAUDE_PROFILE_POINTER, GEMINI_GUARD_MATCHER,
-    canonical_guard, claude_instruction_files_mode, managed_hook, selected_agents, toml_defines,
+    canonical_guard, claude_instruction_files_mode, managed_hook, selected_agents, shared_skill_names, toml_defines,
 )
 from discover_and_adopt import (  # noqa: E402
     detect_rules_language, render_rules, rules_template_path,
@@ -185,14 +185,10 @@ def check_profile_parity():
     orca_dir = home / 'Library/Application Support/orca'
     agents_skills = home / '.agents/skills'
     agents = selected_agents(home)
-    # Exactly what sync_profiles distributes: anything else is not something --sync-profiles can fix.
-    required_skills = {
-        d.name for d in agents_skills.iterdir()
-        if (d.is_dir() or d.is_symlink())
-        and (d / 'SKILL.md').is_file()
-        and not d.name.startswith('.')
-        and d.name not in {'synced', 'computer-use'}
-    } if agents_skills.is_dir() else set()
+    required_skills = shared_skill_names(agents_skills)
+
+    def missing_skills(directory):
+        return [name for name in required_skills if not (directory / name / 'SKILL.md').is_file()]
 
     agy_missing = {}
     agy_dirs = [
@@ -201,8 +197,7 @@ def check_profile_parity():
         ('gemini_config', home / '.gemini/config/skills'),
     ] if 'antigravity' in agents else []
     for label, p in agy_dirs:
-        present = {x.name for x in p.iterdir()} if p.is_dir() else set()
-        missing = sorted(required_skills - present)
+        missing = missing_skills(p)
         if missing:
             agy_missing[label] = missing
 
@@ -222,7 +217,8 @@ def check_profile_parity():
         agents_md_both_mode = (
             claude_instruction_files_mode(read_json(p / 'settings.json')) == CLAUDE_INSTRUCTION_FILES_MODE
         )
-        has_skills = (p / 'skills').is_dir()
+        missing = missing_skills(p / 'skills')
+        has_skills = (p / 'skills').is_dir() and not missing
         has_xcode_mcp = False
         cj = p / '.claude.json'
         if cj.is_file():
@@ -236,6 +232,7 @@ def check_profile_parity():
             'claude_md_pointer_ok': claude_md_pointer_ok,
             'agents_md_both_mode': agents_md_both_mode,
             'has_skills': has_skills,
+            'missing_shared_skills': missing,
             'has_xcode_mcp': has_xcode_mcp,
             'ok': claude_md_pointer_ok and agents_md_both_mode and has_skills and (has_xcode_mcp or not require_xcode_mcp),
         })
@@ -250,16 +247,14 @@ def check_profile_parity():
             has_xcode_mcp = cfg.is_file() and toml_defines(cfg.read_text(encoding='utf-8'), ('mcp_servers', 'xcode'))
         except (OSError, UnicodeDecodeError):
             has_xcode_mcp = False
-        skill_dir = p / 'skills'
-        present_skills = {x.name for x in skill_dir.iterdir()} if skill_dir.is_dir() else set()
-        missing_skills = sorted(required_skills - present_skills)
+        missing = missing_skills(p / 'skills')
         codex_accounts.append({
             'account_id': aid,
             'has_agents_md': has_agents_md,
             'has_hooks_json': has_hooks_json,
             'has_xcode_mcp': has_xcode_mcp,
-            'missing_shared_skills': missing_skills,
-            'ok': has_agents_md and has_hooks_json and (has_xcode_mcp or not require_xcode_mcp) and not missing_skills,
+            'missing_shared_skills': missing,
+            'ok': has_agents_md and has_hooks_json and (has_xcode_mcp or not require_xcode_mcp) and not missing,
         })
 
     all_ok = (
@@ -548,7 +543,10 @@ def check_backup_health():
             continue
         receipt = read_json(STORAGE_ROOT / 'status' / f'{job}.json')
         state = receipt.get('state') or 'never-run'
-        message = str(receipt.get('message') or '')[:200]
+        message = str(receipt.get('message') or '').strip()
+        if len(message) > 200:
+            # Long Restic paths can otherwise displace the OS error at the end.
+            message = message[:96] + ' … ' + message[-101:]
         last_ok = receipt.get('last_ok') or (receipt.get('time') if state in ('ok', 'warn') else None)
         ok_hours = hours_since(last_ok)
         loaded = launchd_loaded(plists[0].stem)
@@ -817,10 +815,12 @@ def check_guard_hooks():
     if orca_agy_hooks.parent.is_dir():
         files['antigravity_chat'] = ('antigravity', orca_agy_hooks, 'agent-guard', 'PreToolUse',
                                      ANTIGRAVITY_GUARD_MATCHER, None)
-    for path in sorted(orca.glob('codex-accounts/*/home/hooks.json')):
+    for account in sorted(orca.glob('codex-accounts/*/home')):
+        path = account / 'hooks.json'
         files[f'codex/{path.parent.parent.name}'] = ('codex', path, 'hooks', 'PreToolUse', None,
                                                      path.parent / 'config.toml')
-    for path in sorted(orca.glob('claude-profiles/*/home/settings.json')):
+    for account in sorted(orca.glob('claude-profiles/*/home')):
+        path = account / 'settings.json'
         files[f'claude/{path.parent.parent.name}'] = ('claude', path, 'hooks', 'PreToolUse',
                                                       CLAUDE_GUARD_MATCHER, None)
     wired, approval, attention, advice = {}, {}, [], []
@@ -828,7 +828,7 @@ def check_guard_hooks():
                or _CFG_ENV.get('ENABLE_PRETOOLUSE_GUARDRAILS') or 'true').lower() == 'true'
     command = shlex.quote(str(home / '.local/bin/agent-guard')) + ' --mode hook'
     for label, (agent, path, container, event, matcher, codex_config) in files.items():
-        if agent not in agents or (not path.exists() and label != 'antigravity_chat'):
+        if agent not in agents or not path.parent.is_dir():
             continue
         node = read_json(path).get(container)
         groups = node.get(event) if isinstance(node, dict) else None

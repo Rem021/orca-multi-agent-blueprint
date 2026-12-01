@@ -208,6 +208,9 @@ agent-governor audit                          # 规则文件预算、技能、�
 
 `gc` 会跳过 Git 跟踪的文件、被进程打开的文件、仍在租期内的任务目录、带 `.keep`/`.pinned` 标记的内容和
 `work/retained/`。`agent-hygiene` 任务每隔几小时自动运行它。
+用 `agent-governor gc --workspace-only --json` 可预览工作区文件。执行后的 `filesystem_items` 和
+`filesystem_bytes` 分别是实际移入废纸篓的条目数与字节数。收据另列模拟器删除和 LaunchServices 注册变更；
+撤销功能可以还原文件。默认回收临时模拟器时，还会与 `agent-test-device` 创建时记录的设备 ID 和名称核对。
 
 ```bash
 agent-test-device simulator --type com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro -- ./run-ui-tests

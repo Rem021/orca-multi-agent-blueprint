@@ -428,7 +428,7 @@ function parseJsonSafe<T>(raw: string): T | null {
   }
 }
 
-function parseGcReport(raw: Record<string, unknown>): GcReportSummary {
+export function parseGcReport(raw: Record<string, unknown>): GcReportSummary {
   const categoriesObj = (raw.categories as Record<string, { count?: number; bytes?: number }>) || {}
   const categories: GcCategoryStat[] = Object.entries(categoriesObj)
     .map(([category, v]) => ({
@@ -438,19 +438,18 @@ function parseGcReport(raw: Record<string, unknown>): GcReportSummary {
     }))
     .sort((a, b) => b.bytes - a.bytes)
 
-  const candidates = Array.isArray(raw.candidates)
-    ? raw.candidates
-        .map((c: Record<string, unknown>) => ({
-          category: String(c.category ?? 'other'),
-          path: String(c.path ?? ''),
-          sizeBytes: Number(c.size_bytes ?? 0),
-          sizeHuman: String(c.size_human ?? ''),
-          ageHours: typeof c.age_hours === 'number' ? c.age_hours : null,
-          reason: String(c.reason ?? '')
-        }))
-        .sort((a, b) => b.sizeBytes - a.sizeBytes)
-        .slice(0, 40)
-    : []
+  const fileRows = Array.isArray(raw.candidates) ? raw.candidates : []
+  const candidates = fileRows
+    .map((c: Record<string, unknown>) => ({
+      category: String(c.category ?? 'other'),
+      path: String(c.path ?? ''),
+      sizeBytes: Number(c.size_bytes ?? 0),
+      sizeHuman: String(c.size_human ?? ''),
+      ageHours: typeof c.age_hours === 'number' ? c.age_hours : null,
+      reason: String(c.reason ?? '')
+    }))
+    .sort((a, b) => b.sizeBytes - a.sizeBytes)
+    .slice(0, 40)
 
   const ephemeralSimulators: SimDevice[] = Array.isArray(raw.ephemeral_simulators)
     ? raw.ephemeral_simulators.map((s: Record<string, unknown>) => ({
@@ -468,6 +467,8 @@ function parseGcReport(raw: Record<string, unknown>): GcReportSummary {
   return {
     mode: String(raw.mode ?? 'daily'),
     execution: String(raw.execution ?? 'dry-run'),
+    filesystemItems: Number(raw.filesystem_items ?? fileRows.length),
+    filesystemBytes: Number(raw.filesystem_bytes ?? fileRows.reduce((total, row) => total + Number(row.size_bytes ?? 0), 0)),
     totalCandidates: Number(raw.total_candidates ?? 0),
     reclaimableBytes: Number(raw.reclaimable_bytes ?? 0),
     reclaimableHuman: String(raw.reclaimable_human ?? '0 B'),
@@ -513,6 +514,7 @@ async function collectTrashBatches(homeDir: string): Promise<TrashBatch[]> {
       if (!txt) continue
       const parsed = parseJsonSafe<{
         created_at?: string
+        restored_count?: number
         restored_at?: string
         mode?: string
         total_items?: number
@@ -559,6 +561,7 @@ async function collectTrashBatches(homeDir: string): Promise<TrashBatch[]> {
         manifestPath,
         createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
         mode: String(parsed.mode ?? 'daily'),
+        restorableItems: Math.max(0, items.filter((it) => it.stagedPath).length - (parsed.restored_count ?? 0)),
         inTrash: true,
         restoredAt: Number.isFinite(restoredMs) ? restoredMs : null,
         totalItems: Number(parsed.total_items ?? items.length),
@@ -567,7 +570,7 @@ async function collectTrashBatches(homeDir: string): Promise<TrashBatch[]> {
         categories: [...catMap.entries()]
           .map(([category, v]) => ({ category, count: v.count, bytes: v.bytes }))
           .sort((a, b) => b.bytes - a.bytes),
-        items: items.slice(0, 25)
+        items
       })
     }
     if (batches.length >= 15) break
@@ -1326,7 +1329,14 @@ export function createNodeCollector(): OpsCollector {
       }
       const keepFile = path.join(resolved, '.keep')
       if (keep) {
-        await fs.writeFile(keepFile, `pinned by Workspace Ops Radar at ${new Date().toISOString()}\n`, 'utf8')
+        try {
+          await fs.writeFile(keepFile, `pinned by Workspace Ops Radar at ${new Date().toISOString()}\n`, { flag: 'wx', encoding: 'utf8' })
+        } catch (err) {
+          if ((err as { code?: string }).code !== 'EEXIST') throw err
+          if (!(await fs.lstat(keepFile)).isFile()) {
+            throw Object.assign(new Error('.keep is not a regular file'), { code: 'invalid_params' })
+          }
+        }
         return { ok: true, pinned: true }
       }
       try {
@@ -1336,7 +1346,7 @@ export function createNodeCollector(): OpsCollector {
         }
         await fs.unlink(keepFile)
       } catch (err) {
-        if ((err as { code?: string })?.code === 'invalid_params') throw err
+        if ((err as { code?: string })?.code !== 'ENOENT') throw err
       }
       return { ok: true, pinned: false }
     },
@@ -1364,16 +1374,21 @@ export function createNodeCollector(): OpsCollector {
       const archiveRoot = path.join(env.workspaceRoot, 'AI', 'Archive')
       await fs.mkdir(archiveRoot, { recursive: true })
       let dest = path.join(archiveRoot, `${dateStr}-${topic}`)
-      if (await exists(dest)) {
-        const timeStr = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
-        dest = path.join(archiveRoot, `${dateStr}-${topic}-${timeStr}`)
+      try {
+        await fs.mkdir(dest)
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'EEXIST') throw err
+        dest = await fs.mkdtemp(`${dest}-`)
       }
-      await fs.mkdir(dest, { recursive: true })
 
       const artifacts: string[] = []
       const gitCheck = await runExec('/usr/bin/git', ['-C', resolved, 'rev-parse', '--is-inside-work-tree'], env.childEnv, 10_000)
       let branch = ''
-      if (gitCheck.rc === 0) {
+      if (gitCheck.rc !== 0 && await exists(path.join(resolved, '.git'))) {
+        return { ok: false, archiveDir: dest, topic, totalBytes: 0, message: `Git 工作树读取失败：${gitCheck.stderr.trim()}` }
+      }
+      const isGit = gitCheck.rc === 0 && gitCheck.stdout.trim() === 'true'
+      if (isGit) {
         const bundlePath = path.join(dest, 'repo.bundle')
         const bundleRes = await runExec('/usr/bin/git', ['-C', resolved, 'bundle', 'create', bundlePath, '--all'], env.childEnv, 90_000)
         if (bundleRes.rc !== 0) {
@@ -1385,9 +1400,12 @@ export function createNodeCollector(): OpsCollector {
         }
         artifacts.push('repo.bundle')
         const statusRes = await runExec('/usr/bin/git', ['-C', resolved, 'status', '--porcelain=v1', '--branch'], env.childEnv, 15_000)
-        await fs.writeFile(path.join(dest, 'git-status.txt'), statusRes.stdout || '', 'utf8')
+        if (statusRes.rc !== 0) {
+          return { ok: false, archiveDir: dest, topic, totalBytes: 0, message: `git status 失败：${statusRes.stderr.trim()}` }
+        }
+        await fs.writeFile(path.join(dest, 'git-status.txt'), statusRes.stdout, 'utf8')
         artifacts.push('git-status.txt')
-        const brMatch = (statusRes.stdout || '').match(/^##\s+([^\s.]+)/)
+        const brMatch = statusRes.stdout.match(/^##\s+(.+?)(?:\.\.\.|\s|$)/m)
         if (brMatch) branch = brMatch[1]
       }
 
@@ -1454,7 +1472,7 @@ export function createNodeCollector(): OpsCollector {
         archiveDir: dest,
         topic,
         totalBytes,
-        message: `已安全归档到 ${dest.replace(env.homeDir, '~')}（含 bundle + snapshot + SHA256，原工作树保留）`
+        message: `已安全归档到 ${dest.replace(env.homeDir, '~')}（含 ${isGit ? 'bundle + ' : ''}snapshot + SHA256，原工作树保留）`
       }
     },
 
@@ -1469,14 +1487,19 @@ export function createNodeCollector(): OpsCollector {
         return { ok: false, summary: res.stderr.trim() || 'Orca workspace cleanup failed' }
       }
       const parsed = parseJsonSafe<{
-        result?: { counts?: { removed?: number; kept?: number; failed?: number }; rows?: unknown[] }
+        result?: { counts?: { removed?: number; archived?: number; kept?: number; failed?: number }; rows?: unknown[] }
       }>(res.stdout)
-      if (apply && parsed?.result?.counts) {
-        const c = parsed.result.counts
-        return { ok: true, summary: `Removed ${c.removed ?? 0}, kept ${c.kept ?? 0}, failed ${c.failed ?? 0}` }
+      const counts = parsed?.result?.counts
+      if (apply && counts && typeof counts.failed === 'number') {
+        return {
+          ok: counts.failed === 0,
+          summary: `Removed ${counts.removed ?? 0}, archived ${counts.archived ?? 0}, kept ${counts.kept ?? 0}, failed ${counts.failed}`
+        }
       }
-      const rows = parsed?.result?.rows?.length ?? 0
-      return { ok: true, summary: `Preview evaluated ${rows} worktree(s)` }
+      if (!apply && Array.isArray(parsed?.result?.rows)) {
+        return { ok: true, summary: `Preview evaluated ${parsed.result.rows.length} worktree(s)` }
+      }
+      return { ok: false, summary: 'Orca returned an unreadable cleanup receipt' }
     },
 
     async saveHygieneConfig(env: ResolvedEnv, next: HygieneConfig): Promise<HygieneConfig> {

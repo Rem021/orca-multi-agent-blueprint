@@ -27,13 +27,19 @@ Report `summary.attention` word for word; do not claim success while it lists it
 ```bash
 SCRATCH_DIR="$(agent-governor scratch --topic <topic>)"   # work/_scratch, 3-day TTL
 TEST_DIR="$(agent-governor test-dir --topic <topic>)"     # work/_tests, 7-day TTL
-agent-governor audit                                      # read-only rules/skills/clutter audit
-agent-governor gc                                         # dry run: what would move to the Trash
-agent-governor gc --skip-simulators --apply               # move eligible items to the Trash
+agent-governor audit                                      # inspect rules, skills and project layout
+agent-governor triage --json                              # inventory legacy work folders
+agent-governor gc --workspace-only --json                 # preview workspace files, sizes and protection reasons
+agent-governor gc --workspace-only --apply --json         # apply that scope and return a batch manifest
 ```
 
-`gc` never deletes: it moves items to the Trash and skips anything tracked by Git, open by a process,
-marked `.keep`/`.pinned`, or under `work/retained/`.
+Pass `--root <project>` to inspect one project and its nested repositories. Omit `--workspace-only` to
+include home caches, simulators and LaunchServices. Use both `--skip-simulators --skip-launchservices`
+for filesystem-only cleanup in that wider scope. Repeat the preview flags when applying.
+
+Filesystem entries move to same-volume Trash. Read `protected_skips` and `errors`, and keep the returned
+`manifest` path. Preview recovery with `agent-governor restore "<manifest>" --dry-run` and restore with
+`--apply`. Simulator deletion and LaunchServices unregistration are external actions logged in the manifest.
 
 ## Disposable test devices (`agent-test-device`)
 
@@ -48,9 +54,12 @@ Each run owns one instance (`AGENT_TEST_UDID`, `AGENT_TEST_QMP`) and removes onl
 Reclaiming leftovers: a temporary name, a count or an idle state never proves an instance is finished.
 Match it to its creation record and confirm no active owner or lease first; list uncertain ones for the user.
 
-- **iOS simulators**: take candidates from `ephemeral_simulators` in `agent-governor gc --json` (the shared
-  primary/secondary UDIDs are excluded) → claim the lease and re-check the owner → `xcrun simctl shutdown`
-  → `xcrun simctl delete` → release the lease.
+- **iOS simulators**: inspect `ephemeral_simulators` from `agent-governor gc --json` and verify the UDID
+  against `creation_receipt` (written after `simctl create` returns its UDID). Older devices without a receipt
+  can be inventoried with `gc --broad-simulator-names --dry-run --json`. This flag also admits name-only
+  matches when applied. Applying the full GC also processes its other candidates. It reserves each
+  simulator, rechecks shutdown state, owner and idle time, then deletes eligible devices. Device data cannot
+  be restored from the Trash manifest.
 - **QEMU**: match the QMP socket and runtime folder to the launch record → stop through QMP → confirm the
   process exited and nothing holds the disks → remove the disposable folder.
 - **Other VM managers**: match the instance ID you created → stop and wait → delete the instance and its

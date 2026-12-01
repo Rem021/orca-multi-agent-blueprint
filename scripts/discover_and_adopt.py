@@ -191,8 +191,10 @@ def discover_and_adopt_projects(volume_root: Path, apply: bool) -> dict:
             try:
                 repos = (json.loads(out).get("result") or {}).get("repos") or []
                 for r in repos:
-                    rpath = Path(r.get("path", ""))
-                    if rpath.is_dir() and r.get("displayName") and "/Worktrees/" not in str(rpath):
+                    if not isinstance(r, dict) or not isinstance(r.get("path"), str):
+                        continue
+                    rpath = Path(r["path"])
+                    if rpath.is_absolute() and rpath.is_dir() and r.get("displayName") and "/Worktrees/" not in str(rpath):
                         by_path.setdefault(rpath.resolve(), r["displayName"])
             except Exception:
                 pass
@@ -216,25 +218,27 @@ def discover_and_adopt_projects(volume_root: Path, apply: bool) -> dict:
                 repo_slug = m.group(1)
 
         actions_for_project = []
-        if in_ai_projects:
+        if in_ai_projects and (path / "work").is_symlink():
+            actions_for_project.append("skip_symlinked_work_layout")
+        elif in_ai_projects:
             for sub in ("docs", "reports", "outputs", "work", "work/_scratch", "work/_tests", "work/retained"):
                 sd = path / sub
-                if not sd.exists():
+                if not os.path.lexists(sd):
                     actions_for_project.append(f"mkdir:{sub}")
                     if apply:
                         sd.mkdir(parents=True, exist_ok=True)
             shield = path / "work/.metadata_never_index"
-            if not shield.exists():
+            if not os.path.lexists(shield):
                 actions_for_project.append("touch:work/.metadata_never_index")
                 if apply:
                     shield.parent.mkdir(parents=True, exist_ok=True)
-                    shield.write_text("", encoding="utf-8")
+                    shield.touch(exist_ok=False)
 
             if is_git and Path(git_top).resolve() == path.resolve():
                 exclude_file = path / ".git/info/exclude"
                 if exclude_file.is_file():
                     ex_text = exclude_file.read_text(encoding="utf-8", errors="ignore")
-                    if "/work/" not in ex_text and "\nwork/\n" not in f"\n{ex_text}\n":
+                    if not {"/work/", "work/"}.intersection(ex_text.splitlines()):
                         actions_for_project.append("git_exclude:/work/")
                         if apply:
                             with exclude_file.open("a", encoding="utf-8") as f:

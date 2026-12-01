@@ -66,6 +66,16 @@ class TestBackupHealth(DoctorCase):
         self.assertEqual(result["jobs"]["icloud-package"]["state"], "ok")
         self.assertFalse(result["jobs"]["backup-hot"]["installed"])
 
+    def test_long_backup_error_keeps_operation_and_failure_reason(self):
+        cause = "device not configured"
+        self.install_job("backup-hot", state="fail", message="sync " + "path/" * 80 + cause)
+        result = doctor.check_backup_health()
+        message = result["jobs"]["backup-hot"]["message"]
+        self.assertTrue(message.startswith("sync "))
+        self.assertTrue(message.endswith(cause))
+        self.assertLessEqual(len(message), 200)
+        self.assertIn(cause, result["attention"][0])
+
     def test_job_that_only_ever_skipped_is_reported(self):
         # The regression this check exists for: installed and loaded, yet it has never backed anything up
         self.install_job("backup-hot", state="skipped", message="NAS not mounted", time=stamp(1))
@@ -296,10 +306,16 @@ class TestDiscoverAdoptAndSyncProfiles(unittest.TestCase):
             nested_repo = projs / "Hub/outputs/lab"
             (nested_repo / ".git").mkdir(parents=True)
 
+            linked = projs / "Linked"
+            linked.mkdir()
+            external_work = vol / "external-work"
+            external_work.mkdir()
+            (linked / "work").symlink_to(external_work)
             fake_orca_out = json.dumps(
                 {
                     "result": {
                         "repos": [
+                            {"displayName": "Incomplete"},
                             {"displayName": "Lab", "path": str(nested_repo)},
                         ]
                     }
@@ -319,6 +335,9 @@ class TestDiscoverAdoptAndSyncProfiles(unittest.TestCase):
 
             keys = [e["key"] for e in res["registry"]]
             self.assertEqual(len(keys), len(set(keys)), f"Duplicate keys generated: {keys}")
+            self.assertNotIn("incomplete", keys)
+            self.assertIn("linked", keys)
+            self.assertEqual(list(external_work.iterdir()), [])
             self.assertIn("示例项目", keys)
             self.assertIn("演示工具", keys)
             self.assertTrue((projs / "Hub/docs").is_dir())
@@ -578,6 +597,7 @@ class TestProfileParity(DoctorCase):
         for t in targets:
             for name in (*core, "custom-team-skill"):
                 (t / name).mkdir(parents=True)
+                (t / name / "SKILL.md").write_text(name)
 
         codex_home = orca_dir / "codex-accounts/acct-1/home"
         (codex_home / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
@@ -588,6 +608,14 @@ class TestProfileParity(DoctorCase):
         self.assertTrue(res["all_aligned"], res)
         self.assertEqual(res["antigravity_missing_skills"], {})
         self.assertEqual(res["codex_accounts"][0]["missing_shared_skills"], [])
+
+        (targets[0] / core[0] / "SKILL.md").unlink()
+        (targets[-1] / core[1] / "SKILL.md").unlink()
+        (targets[-1] / core[1] / "SKILL.md").symlink_to("missing")
+        broken = doctor.check_profile_parity()
+        self.assertFalse(broken["all_aligned"])
+        self.assertEqual(broken["antigravity_missing_skills"]["antigravity_chat_config"], [core[0]])
+        self.assertEqual(broken["codex_accounts"][0]["missing_shared_skills"], [core[1]])
 
         # Adding a new shared skill to ~/.agents/skills without syncing it should fail parity
         (agents_skills / "new-unsynced-skill").mkdir(parents=True)
@@ -699,6 +727,35 @@ class TestAgentAwareSync(unittest.TestCase):
         self.assertEqual(oct((plain / "config.toml").stat().st_mode & 0o777), "0o600")
         self.assertEqual([a for a in self.sync(WORKER_AGENTS="codex", ENABLE_PRETOOLUSE_GUARDRAILS="false",
                                                ENABLE_XCODE_MCP="true")["actions"]], [])
+
+    def test_new_profiles_get_their_hooks_and_mcp_in_one_sync(self):
+        account_dirs = self.home / "Library/Application Support/orca"
+        codex = account_dirs / "codex-accounts/first/home"
+        claude = account_dirs / "claude-profiles/first/home"
+        for folder in (codex, claude, self.home / ".claude", self.home / ".codex"):
+            folder.mkdir(parents=True)
+        env = {"WORKER_AGENTS": "claude,codex", "ENABLE_PRETOOLUSE_GUARDRAILS": "true", "ENABLE_XCODE_MCP": "true"}
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), **env}):
+            before = doctor.check_guard_hooks()
+            self.assertEqual(before["wired"], dict.fromkeys(("codex", "claude", "claude/first", "codex/first"), False))
+            self.assertEqual(len(before["attention"]), 4)
+            self.sync(**env)
+            after = doctor.check_guard_hooks()
+            parity = doctor.check_profile_parity()
+            self.assertTrue(parity["codex_accounts"][0]["has_xcode_mcp"])
+            self.assertTrue(parity["claude_profiles"][0]["has_xcode_mcp"])
+            self.assertEqual(after["wired"], dict.fromkeys(before["wired"], True))
+            self.assertEqual(self.sync(**env)["actions"], [])
+
+    def test_sync_leaves_rules_of_unselected_agents_alone(self):
+        orca_dir = self.home / "Library/Application Support/orca"
+        sources = (self.home / ".gemini/GEMINI.md", self.home / ".codex/AGENTS.md")
+        targets = (orca_dir / "antigravity-chat/GEMINI.md", orca_dir / "codex-runtime-home/home/AGENTS.md")
+        for file in (*sources, *targets):
+            file.parent.mkdir(parents=True)
+            file.write_text("shared" if file in sources else "local rules")
+        self.sync(WORKER_AGENTS="claude")
+        self.assertEqual([file.read_text() for file in targets], ["local rules", "local rules"])
 
     def test_agents_that_are_not_installed_get_nothing(self):
         with mock.patch.object(sync_profiles.shutil, "which", return_value=None):

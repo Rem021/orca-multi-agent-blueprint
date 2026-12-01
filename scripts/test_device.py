@@ -81,21 +81,37 @@ def dispose_simulator(name, udid):
             time.sleep(1)
 
 
+def write_simulator_receipt(name, udid):
+    """Record the identity actually returned by simctl create for recovery after supervisor failure."""
+    directory = Path.home() / ".orca/test-devices/simulators"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{udid}.json"
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump({"schema": "agent-test-device/simulator-v1", "name": name, "udid": udid}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
 def simulator(args, test, checkpoint):
     name = f"agent-tmp-job-{os.getpid()}-{uuid.uuid4().hex}"
     udid = None
+    receipt = None
     try:
         command = SIMCTL + ["create", name, args.type]
         if args.runtime:
             command.append(args.runtime)
         raw = subprocess.check_output(command, text=True, timeout=120).strip()
         udid = str(uuid.UUID(raw)).upper()
+        receipt = write_simulator_receipt(name, udid)
         env = {**os.environ, "AGENT_TEST_UDID": udid}
         print(f"Temporary simulator {name} {udid}", file=sys.stderr, flush=True)
         rc = run_test(SIMCTL + ["bootstatus", udid, "-b"], env, checkpoint)
         return rc or run_test(test, env, checkpoint)
     finally:
         dispose_simulator(name, udid)
+        if receipt is not None:
+            receipt.unlink(missing_ok=True)
 
 
 def _disables_snapshot(option):

@@ -206,7 +206,12 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     let latestSnapshot: OpsSnapshot = buildSnapshot()
 
     function serial<T>(task: () => Promise<T>): Promise<T> {
-      const next = serialQueue.then(task, task)
+      const next = serialQueue.then(task).catch(async (error) => {
+        // Action handlers clear their busy flags in finally, even when a collector rejects.
+        // Publish that state before the request error reaches the panel.
+        await publish(false)
+        throw error
+      })
       serialQueue = next.catch(() => undefined)
       return next
     }
@@ -304,7 +309,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       const existing = new Map(persisted.archivedBatches.map((b) => [b.id, b]))
       let changed = false
       for (const b of liveBatches) {
-        if (!existing.has(b.id)) {
+        const old = existing.get(b.id)
+        if (!old || old.restoredAt !== b.restoredAt || old.restorableItems !== b.restorableItems || old.totalItems !== b.totalItems) {
           existing.set(b.id, { ...b, items: b.items.slice(0, 15) })
           changed = true
         }
@@ -680,7 +686,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
             (w) => w.state === 'waiting' && (w.waitingMinutes ?? 0) >= waitThreshold
           ).length,
           reclaimableBytes: gcPreviewData?.gcDryRun?.reclaimableBytes ?? 0,
-          trashBatches: recentBatches.filter((b) => b.inTrash && !b.restoredAt).length
+          trashBatches: recentBatches.filter((b) => b.inTrash && !b.restoredAt && (b.restorableItems ?? b.totalItems) > 0).length
         },
         disk: fastData?.disk ?? null,
         diskTrend: computeDiskTrend(diskSamples, currentSettings.diskWarnFreePercent, nowMs),
@@ -1278,29 +1284,34 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       if (!currentEnv) throw { code: 'unavailable' }
       const tag = `gc:${mode}:${apply ? 'apply' : 'dry'}`
       busySet.add(tag)
-      await publish(false)
       try {
+        await publish(false)
         const report = await collector.runGovernorGc(currentEnv, mode, apply)
-        gcPreviewData = {
-          ...(gcPreviewData ?? { gcDryRun: null, orcaCleanupPreview: null }),
-          gcDryRun: report
+        const applied = report.execution === 'applied'
+        const preview = report.execution === 'dry-run'
+        if (applied || (preview && mode === 'daily')) {
+          gcPreviewData = {
+            orcaCleanupPreview: gcPreviewData?.orcaCleanupPreview ?? null,
+            gcDryRun: preview ? report : null
+          }
+          gcPreviewUpdatedAt = preview ? Date.now() : null
         }
-        gcPreviewUpdatedAt = Date.now()
-        const modeLabel = mode === 'session-end' ? '收尾清理' : mode === 'deep' ? '深度清理' : '清理'
+        const operations = [
+          `${report.filesystemItems} 项文件或目录移入废纸篓（${formatBytes(report.filesystemBytes)}）`,
+          report.ephemeralSimulators.length ? `删除 ${report.ephemeralSimulators.length} 个模拟器` : '',
+          report.launchservicesGhostsCount ? `注销 ${report.launchservicesGhostsCount} 项应用记录` : ''
+        ].filter(Boolean)
+        const summary = applied ? operations.join('，')
+          : preview ? `预览：${report.totalCandidates} 项可清理（${report.reclaimableHuman}），${report.protectedSkipsCount} 项受保护`
+          : `本次清理未执行（${report.execution}）`
         lastNotice = {
-          tone: report.errors.length ? 'warning' : 'success',
-          message: apply
-            ? report.totalCandidates > 0
-              ? `${modeLabel}完成：${report.totalCandidates} 项 · ${report.reclaimableHuman} 已移入废纸篓`
-              : `${modeLabel}完成：没有到期的项目`
-            : `预览：${report.totalCandidates} 项可回收 (${report.reclaimableHuman})，${report.protectedSkipsCount} 项受保护`,
+          tone: report.errors.length || (!applied && !preview) ? 'warning' : 'success',
+          message: report.errors.length ? `${summary}；${report.errors.length} 项错误：${report.errors[0]}` : summary,
           at: Date.now(),
-          undo:
-            apply && report.manifestPath && report.totalCandidates > 0
-              ? { kind: 'restore', manifestPath: report.manifestPath }
-              : null
+          undo: applied && report.manifestPath && report.filesystemItems > 0
+            ? { kind: 'restore', manifestPath: report.manifestPath } : null
         }
-        if (apply) {
+        if (applied) {
           lastManualGcAt = Date.now()
           fastData = await collector.collectFast(currentSettings.gcIntervalHours)
           await archiveSeenBatches(fastData.trashBatches)
@@ -1315,16 +1326,17 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       if (!currentEnv) await refreshScope('fast', false)
       if (!currentEnv) throw { code: 'unavailable' }
       busySet.add('restore')
-      await publish(false)
       try {
+        await publish(false)
         const res = await collector.restoreTrashBatch(currentEnv, manifestPath, apply)
         lastNotice = {
           tone: res.ok ? 'success' : 'danger',
           message: res.message,
           at: Date.now()
         }
-        if (apply && res.ok) {
+        if (apply && (res.ok || res.restored > 0)) {
           fastData = await collector.collectFast(currentSettings.gcIntervalHours)
+          await archiveSeenBatches(fastData.trashBatches)
         }
       } finally {
         busySet.delete('restore')
@@ -1336,8 +1348,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       if (!currentEnv) await refreshScope('fast', false)
       if (!currentEnv) throw { code: 'unavailable' }
       busySet.add('keep')
-      await publish(false)
       try {
+        await publish(false)
         const res = await collector.toggleKeepMarker(currentEnv, targetPath, keep)
         keepOverrides.set(targetPath, { pinned: res.pinned, at: Date.now() })
         // Optimistically update heavyStorageData pinned state without forcing an 18s rescan.
@@ -1367,8 +1379,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       if (!currentEnv) await refreshScope('fast', false)
       if (!currentEnv) throw { code: 'unavailable' }
       busySet.add('archive')
-      await publish(false)
       try {
+        await publish(false)
         const res = await collector.archiveWorktree(currentEnv, worktreePath, topic)
         const now = Date.now()
         const rec: ArchiveRecord = {
@@ -1398,8 +1410,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       if (!currentEnv) await refreshScope('fast', false)
       if (!currentEnv) throw { code: 'unavailable' }
       busySet.add('orca-cleanup')
-      await publish(false)
       try {
+        await publish(false)
         const res = await collector.runOrcaCleanup(currentEnv, apply)
         lastNotice = {
           tone: res.ok ? 'success' : 'danger',
@@ -1444,8 +1456,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       })
 
       busySet.add('bot-send')
-      await publish(false, true)
       try {
+        await publish(false, true)
         const { res, route } = await dispatchBotMessage({
           botName,
           subject: brief.subject,
@@ -1491,6 +1503,11 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       return publish(false, true)
     }
 
+    function requireBoolean(value: unknown): boolean {
+      if (typeof value !== 'boolean') throw Object.assign(new Error('Expected a boolean'), { code: 'invalid_params' })
+      return value
+    }
+
     // ─── Panel Request Handlers ───
     orca.panels.handle('ops.snapshot', async () => {
       if (!fastData) {
@@ -1511,15 +1528,15 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     })
 
     orca.panels.handle('ops.runGc', (input) =>
-      serial(() => handleRunGc(input.mode, Boolean(input.apply)))
+      serial(() => handleRunGc(input.mode, requireBoolean(input.apply)))
     )
 
     orca.panels.handle('ops.restoreBatch', (input) =>
-      serial(() => handleRestoreBatch(input.manifestPath, Boolean(input.apply)))
+      serial(() => handleRestoreBatch(input.manifestPath, requireBoolean(input.apply)))
     )
 
     orca.panels.handle('ops.toggleKeep', (input) =>
-      serial(() => handleToggleKeep(input.path, Boolean(input.keep)))
+      serial(() => handleToggleKeep(input.path, requireBoolean(input.keep)))
     )
 
     orca.panels.handle('ops.archiveWorktree', (input) =>
@@ -1558,16 +1575,20 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       return { focused: false, via: 'none' as const }
     })
 
-    orca.panels.handle('ops.batchItems', async ({ id }) => {
+    orca.panels.handle('ops.batchItems', async ({ id, offset = 0 }) => {
       const live = (fastData?.trashBatches ?? []).find((b) => b.id === id)
       const saved = persisted.archivedBatches.find((b) => b.id === id)
-      return { items: (live ?? saved)?.items ?? [] }
+      const rows = (live ?? saved)?.items ?? []
+      if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error('Invalid offset'), { code: 'invalid_params' })
+      const items = rows.slice(offset, offset + 25)
+      const end = offset + items.length
+      return { items, nextOffset: end < rows.length ? end : null }
     })
 
     orca.panels.handle('ops.markRepliesSeen', (input) =>
       serial(async () => {
         await loadPersisted()
-        const ids = Array.isArray(input?.ids) && input.ids.length > 0 ? new Set(input.ids) : null
+        const ids = Array.isArray(input?.ids) ? new Set(input.ids) : null
         let changed = false
         for (const r of persisted.replies) {
           if (r.status === 'ready' && !r.seen && (!ids || ids.has(r.id))) {
@@ -1604,7 +1625,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     )
 
     orca.panels.handle('ops.runOrcaCleanup', (input) =>
-      serial(() => handleRunOrcaCleanup(Boolean(input.apply)))
+      serial(() => handleRunOrcaCleanup(requireBoolean(input.apply)))
     )
 
     orca.panels.handle('ops.escalateBot', (input) => serial(() => handleEscalateBot(input ?? {})))
@@ -1666,8 +1687,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         if (!currentEnv) await refreshScope('fast', false, true)
         if (!currentEnv) throw { code: 'unavailable' }
         busySet.add('settings')
-        await publish(false, true)
         try {
+          await publish(false, true)
           const base: HygieneConfig = input?.reset
             ? { ...DEFAULT_HYGIENE_CONFIG, configPath: currentEnv.hygieneConfig.configPath }
             : { ...currentEnv.hygieneConfig, ...(input ?? {}) }

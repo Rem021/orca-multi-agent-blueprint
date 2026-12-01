@@ -23,7 +23,7 @@ import { SettingsPage } from './views/settings.js'
  * @typedef {{
  *   expanded: Record<string, boolean>, menu: string | null, armed: string | null, inboxAll: boolean,
  *   composer: string, composing: boolean, cleanupTab: string, storageFilter: string, storageQuery: string,
- *   wsFilter: string, batchItems: Record<string, TrashItem[]>, hygieneDraft: Partial<HygieneConfig> | null,
+ *   wsFilter: string, batchItems: Record<string, TrashItem[]>, batchNextOffset: Record<string, number | null>, hygieneDraft: Partial<HygieneConfig> | null,
  *   radarDraft: Partial<OpsSettings> | null, saveState: 'idle' | 'pending' | 'saving' | 'saved' | 'error'
  * }} UiState
  */
@@ -70,6 +70,7 @@ const state = {
     storageQuery: '',
     wsFilter: 'busy',
     batchItems: {},
+    batchNextOffset: {},
     hygieneDraft: null,
     radarDraft: null,
     saveState: 'idle'
@@ -106,18 +107,14 @@ function scheduleRender() {
     state.now = Date.now()
     try {
       render(view(), root)
-      renderFailures = 0
     } catch (err) {
       // Never leave a blank panel: show what broke and a way back, then retry on the next update.
       console.error(err)
-      renderFailures += 1
       root.__vnode = null
       render(Crash(err), root)
     }
   })
 }
-
-let renderFailures = 0
 
 /** @param {unknown} err */
 function Crash(err) {
@@ -181,7 +178,9 @@ async function req(name, input, opts = {}) {
 
 /** @param {OpsSnapshot} next */
 function applySnapshot(next) {
+  if (state.snap && next.generatedAt < state.snap.generatedAt) return
   state.snap = next
+  state.error = null
   const n = next.lastActionNotice
   if (n && n.at > state.seenNoticeAt) {
     state.seenNoticeAt = n.at
@@ -230,20 +229,10 @@ function hideToast() {
 
 /* ───────────────────────── Actions ───────────────────────── */
 
-function snapOrThrow() {
-  if (!state.snap) throw new Error('no snapshot yet')
-  return state.snap
-}
-
 /** @type {Actions} */
 const actions = {
   push(id, params) {
     if (id === 'cleanup' && params?.tab) state.ui.cleanupTab = params.tab
-    if (id === 'settings') {
-      state.ui.hygieneDraft = null
-      state.ui.radarDraft = null
-      state.ui.saveState = 'idle'
-    }
     state.ui.menu = null
     state.stack = [...state.stack, { id, seq: ++seq }]
     scheduleRender()
@@ -317,8 +306,7 @@ const actions = {
     hygieneTimer = setTimeout(async () => {
       state.ui.saveState = 'saving'
       scheduleRender()
-      const full = { ...snapOrThrow().hygieneConfig, ...(state.ui.hygieneDraft || {}) }
-      const res = await req('ops.saveHygieneConfig', full, { busy: 'settings', timeoutMs: 60_000 })
+      const res = await req('ops.saveHygieneConfig', state.ui.hygieneDraft, { busy: 'settings', timeoutMs: 60_000 })
       if (ver === hygieneVer) {
         state.ui.hygieneDraft = null
         markSaved(Boolean(res))
@@ -359,18 +347,17 @@ const actions = {
     if (loadingBatches.has(id)) return
     loadingBatches.add(id)
     void orca.plugin
-      .request('ops.batchItems', { id }, { timeoutMs: 20_000 })
-      .then((/** @type {{ items: TrashItem[] }} */ out) => {
+      .request('ops.batchItems', { id, offset: state.ui.batchNextOffset[id] ?? 0 }, { timeoutMs: 20_000 })
+      .then((/** @type {{ items: TrashItem[], nextOffset: number | null }} */ out) => {
         loadingBatches.delete(id)
-        state.ui.batchItems = { ...state.ui.batchItems, [id]: out?.items ?? [] }
+        state.ui.batchItems[id] = [...(state.ui.batchItems[id] ?? []), ...out.items]
+        state.ui.batchNextOffset[id] = out.nextOffset
         scheduleRender()
       })
       .catch(() => {
         // Keep the preview items; the row can try again next time it opens.
-        const { [id]: _drop, ...rest } = state.ui.batchItems
-        state.ui.batchItems = rest
         loadingBatches.delete(id)
-        showToast('warning', t('没能读取这批的完整清单', 'Could not load the full list'))
+        showToast('warning', t('没能读取这批的清理明细', 'Could not load batch details'))
         scheduleRender()
       })
   },

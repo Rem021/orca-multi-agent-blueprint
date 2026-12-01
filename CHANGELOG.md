@@ -4,6 +4,16 @@ Notable changes to `orca-multi-agent-blueprint`. Versions follow [Semantic Versi
 
 ## [Unreleased]
 
+- Install the selected Orca base skills on new machines and check per-account hooks and skill entry
+  points during profile sync and health checks.
+- Recheck Git tracking before moving cleanup candidates, keep workspace-only scans inside their scope,
+  and verify the creation receipt for an idle simulator before automatic disposal.
+- Show actual cleanup outcomes and available undo actions in Workspace Ops Radar. Batch details are
+  paginated. Preserve existing pin files and reserve a unique destination for every concurrent archive.
+- Verify an incremental migration snapshot against its saved digest before reuse. Preserve the cause
+  at the end of long backup errors in health reports.
+- Confirm the exact merged PR before retiring a task branch and check the configured push destination.
+
 ## [3.1.0] - 2026-11-25
 
 Removes four slowdowns that had crept in. Run `./deploy.sh --apply` to pick them up.

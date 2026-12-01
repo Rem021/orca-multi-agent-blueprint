@@ -25,7 +25,7 @@ What it does (serialized per repository via flock so parallel worktrees queue cl
      for every reported check, and merges exactly the scanned SHA.
 
 Exit codes: 0 merged, 2 refused, 3 rebase conflict, 4 local check failed or test skip added,
-5 secret found, 6 CI failed or timed out, 7 merge failed or unexpected error,
+5 secret found, 6 CI incomplete/failed or merge awaiting confirmation, 7 merge failed or unexpected error,
 10 paused for user decision (PR/branch ready).
 """
 import argparse
@@ -85,17 +85,23 @@ def _read_config():
     try:
         with open(CONFIG, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        if not os.path.islink(CONFIG):
+            return {}
+        raise Stop(2, "shipping configuration points to a missing file: %s" % CONFIG)
+    except (OSError, ValueError) as exc:
+        raise Stop(2, "cannot read shipping configuration %s (%s)" % (CONFIG, type(exc).__name__))
+    if not isinstance(data, dict):
+        raise Stop(2, "shipping configuration must contain a JSON object: %s" % CONFIG)
+    return data
 
 
-def _effective_deny():
-    items = list(DENY)
-    extra = _read_config().get("_deny_repos") or []
-    if isinstance(extra, list):
-        items.extend(str(x).strip() for x in extra if str(x).strip())
-    return tuple(items)
+def repo_denied(top, *names):
+    extra = _read_config().get("_deny_repos", [])
+    if not isinstance(extra, list) or any(not isinstance(item, str) for item in extra):
+        raise Stop(2, "_deny_repos in %s must be a list of repository names" % CONFIG)
+    names = {name.casefold() for name in (*top.split(os.sep), *names) if name}
+    return any(item.strip().casefold() in names for item in (*DENY, *extra))
 
 
 def next_task_hint(branch, base):
@@ -453,8 +459,17 @@ def ensure_clean_worktree(top):
 
 
 def github_slug(url):
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url.strip())
-    return m.group(1) if m else None
+    url = url.strip()
+    scp = re.fullmatch(r"(?:[^/@:]+@)?github\.com:(.+)", url, flags=re.I)
+    if scp:
+        path = scp.group(1)
+    else:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("https", "http", "ssh", "git") or parsed.hostname != "github.com":
+            return None
+        path = parsed.path.removeprefix("/")
+    slug = path.removesuffix("/").removesuffix(".git")
+    return slug if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug) else None
 
 
 def gh_json(args, cwd=None):
@@ -585,7 +600,7 @@ def _hold_reason(args, risk_hits):
 def ship_local_only(args, top, branch):
     main_clone = resolve_main_clone(top) or top
     repo_name = os.path.basename(main_clone.rstrip(os.sep))
-    if any(d and d in (repo_name,) + tuple(top.split(os.sep)) for d in _effective_deny()):
+    if repo_denied(top, repo_name, "local/" + repo_name):
         raise Stop(2, "local/%s is excluded from automatic shipping (SHIP_DENY)" % repo_name)
 
     default = None
@@ -670,9 +685,12 @@ def ship(args):
 
     slug = github_slug(url)
     if not slug:
-        raise Stop(2, "origin remote (%s) is not a GitHub URL in %s" % (url, top))
-    if any(d and (d in top.split(os.sep) or slug.endswith("/" + d)) for d in _effective_deny()):
+        raise Stop(2, "origin is not a GitHub repository URL in %s" % top)
+    if repo_denied(top, slug, slug.rsplit("/", 1)[1]):
         raise Stop(2, "%s is excluded from automatic shipping (SHIP_DENY)" % slug)
+    destinations = git(top, "remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
+    if not destinations or any((github_slug(dest) or "").casefold() != slug.casefold() for dest in destinations):
+        raise Stop(2, "origin has a push destination different from the GitHub repository selected for this PR")
     repo = gh_json(["api", "repos/" + slug]) or {}
     default = repo.get("default_branch") or "main"
     why = refuse_branch(branch, default)
@@ -722,9 +740,9 @@ def check_buckets(pr, slug):
         data = json.loads(p.stdout or "null")
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
-    if not isinstance(data, list) or not data:
+    if not isinstance(data, list) or not data or any(not isinstance(c, dict) for c in data):
         return None
-    return [str(c.get("bucket") or "") for c in data if isinstance(c, dict)]
+    return [str(c.get("bucket") or "") for c in data]
 
 
 def checks_confirmed_green(pr, slug, rounds=3):
@@ -738,8 +756,14 @@ def checks_confirmed_green(pr, slug, rounds=3):
         if all(b in ("pass", "skipping") for b in buckets):
             say("all checks passed on re-check")
             return True
+        if not all(b in ("pass", "skipping", "pending") for b in buckets):
+            return False
         time.sleep(CI_RETRY_DELAY)
-        run(["gh", "pr", "checks", str(pr), "-R", slug, "--watch", "--interval", "20"], check=False, timeout=CI_TIMEOUT)
+        try:
+            run(["gh", "pr", "checks", str(pr), "-R", slug, "--watch", "--interval", "20"],
+                check=False, timeout=CI_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return False
     return False
 
 
@@ -806,26 +830,49 @@ def _ship_github_locked(args, top, branch, slug, repo, default, lock):
                "rebase": repo.get("allow_rebase_merge")}
     method = choose_method(allowed, args.method)
     run(["gh", "pr", "merge", str(pr), "-R", slug, "--" + method, "--match-head-commit", head_sha])
+    # gh pr merge also succeeds when it only enqueues the PR. Keep the branch until GitHub
+    # confirms that this pull request and the exact commit we checked have merged.
+    merged = gh_json(["pr", "view", str(pr), "-R", slug, "--json", "state,headRefOid"])
+    if not isinstance(merged, dict) or merged.get("state") != "MERGED" or merged.get("headRefOid") != head_sha:
+        orca_status(top, pr=pr, status="in-review", unread=True)
+        raise Stop(6, "merge of %s at %s is awaiting confirmation; branch retained" % (pr_url, head_sha[:8]))
     say("merged %s (%s @ %s)" % (pr_url, method, head_sha[:8]))
-    run(["gh", "api", "-X", "DELETE", "repos/%s/git/refs/heads/%s" % (slug, urllib.parse.quote(branch, safe="/"))], check=False)
+    cleanup_merged_branch(top, branch, head_sha, default)
+    orca_status(top, pr=pr, status="completed")
+    say("done. Next task here: %s" % next_task_hint(branch, base))
+    return 0
 
-    git(top, "fetch", "-q", "origin", default, check=False)
+
+def cleanup_merged_branch(top, branch, head_sha, default):
+    ref = "refs/heads/" + branch
+    # The lease is checked on the remote even when a different agent pushes after the merge.
+    removed = git(top, "push", "-q", "--force-with-lease=" + ref + ":" + head_sha, "origin", ":" + ref, check=False)
+    if removed.returncode:
+        say("remote branch cleanup skipped (%s)" % branch)
+    if (git(top, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != branch
+            or git(top, "rev-parse", "HEAD").stdout.strip() != head_sha
+            or git(top, "status", "--porcelain").stdout.strip()):
+        say("retained local worktree because it changed during shipping")
+        return
+    if git(top, "fetch", "-q", "origin", default, check=False).returncode:
+        say("retained local branch because fetching the merged base failed")
+        return
+    base = "origin/" + default
     main_clone = resolve_main_clone(top)
     if top == main_clone:
-        git(main_clone, "switch", "-q", default, check=False)
-        git(main_clone, "merge", "-q", "--ff-only", base, check=False)
-        git(main_clone, "branch", "-D", branch, check=False)
+        if git(top, "switch", "-q", default, check=False).returncode:
+            return
+        if git(top, "merge", "-q", "--ff-only", base, check=False).returncode:
+            return
     else:
         if main_clone and git(main_clone, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() == default \
                 and not git(main_clone, "status", "--porcelain", "--untracked-files=no").stdout.strip():
             if git(main_clone, "merge", "-q", "--ff-only", base, check=False).returncode == 0:
                 say("main clone fast-forwarded")
-        git(top, "switch", "-q", "--detach", base, check=False)
-        if main_clone:
-            git(top, "branch", "-D", branch, check=False)
-    orca_status(top, pr=pr, status="completed")
-    say("done. Next task here: %s" % next_task_hint(branch, base))
-    return 0
+        if git(top, "switch", "-q", "--detach", base, check=False).returncode:
+            return
+    if main_clone and git(top, "rev-parse", ref, check=False).stdout.strip() == head_sha:
+        git(top, "branch", "-D", branch, check=False)
 
 
 def main(argv=None):

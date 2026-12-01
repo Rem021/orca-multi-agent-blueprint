@@ -741,7 +741,23 @@ class AgentGovernorTests(unittest.TestCase):
         def scan(broad: bool = False):
             return ag.scan_ephemeral_simulators(time.time(), 0, set(), [], self.home, coord, broad_names=broad)
         with mock.patch.object(ag.subprocess, "run", side_effect=inventory), mock.patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(scan(), [], "legacy name without a creation receipt is kept")
+            self.assertEqual(len(scan(broad=True)), 1, "explicit broad inventory includes legacy devices")
+            receipt = self.home / ".orca/test-devices/simulators" / f"{udid}.json"
+            receipt.parent.mkdir(parents=True)
+            record = {"schema": "agent-test-device/simulator-v1", "name": dev["name"], "udid": udid}
+            receipt.write_text(json.dumps({**record, "udid": "different"}))
+            self.assertEqual(scan(), [], "receipt identity mismatch keeps the device")
+            receipt.write_text(json.dumps(record))
             self.assertEqual(len(scan()), 1)
+            (data / ".keep").touch()
+            self.assertEqual(scan(), [], "pin marker keeps simulator data")
+            (data / ".keep").unlink()
+            locked = data / "private"
+            locked.mkdir()
+            self._lock_mode(locked, 0o000)
+            self.assertEqual(scan(), [], "unreadable data prevents an idle-age decision")
+            locked.chmod(0o700)
             with ag.reserve_simulator_for_gc(coord, udid) as reserved:
                 self.assertTrue(reserved)
                 self.assertEqual(scan(), [])
@@ -896,6 +912,8 @@ class AgentGovernorTests(unittest.TestCase):
         # lsof non-(0,1) exit codes, stderr warnings, rc=0 empty stdout, and truncated stdout all fail-closed
         bad_lsof_runs = [
             subprocess.CompletedProcess(["lsof"], 2, "", "lsof: fatal error"),
+            subprocess.CompletedProcess(["lsof"], 1, "", ""),
+            subprocess.CompletedProcess(["lsof"], 1, "p123\nn/some/path\n", ""),
             subprocess.CompletedProcess(["lsof"], 1, "", "lsof: WARNING: can't opendir(...): Permission denied\n"),
             subprocess.CompletedProcess(["lsof"], 0, "", ""),
             subprocess.CompletedProcess(["lsof"], 0, "p123\nn/incomplete-no-newline", ""),
@@ -973,14 +991,16 @@ class AgentGovernorTests(unittest.TestCase):
         c_pin = sc / "cand_pin"
         c_lease = sc / "cand_lease"
         c_newfile = sc / "cand_newfile"
+        c_tracked = sc / "added-after-scan"
         c_ok = sc / "cand_reapable"
-        for d in (c_pin, c_lease, c_newfile, c_ok):
+        for d in (c_pin, c_lease, c_newfile, c_tracked, c_ok):
             d.mkdir(parents=True)
             (d / "old.txt").write_text("old", encoding="utf-8")
 
         future_now = time.time() + 10 * 86400
 
         def mutate_during_lsof(paths: list[Path]) -> set[Path]:
+            subprocess.run(["git", "-C", str(proj), "add", "-f", str(c_tracked)], check=True)
             (c_pin / ".keep").write_text("pinned late", encoding="utf-8")
             far_exp = (datetime.fromtimestamp(future_now, tz=timezone.utc) + timedelta(days=20)).isoformat()
             (c_lease / ".agent-lease.json").write_text(json.dumps({"expires_at": far_exp}), encoding="utf-8")
@@ -1008,6 +1028,7 @@ class AgentGovernorTests(unittest.TestCase):
         with mock.patch.object(ag, "find_lsof_busy_paths", side_effect=mutate_during_lsof):
             rep = ag.run_gc(ns_gc)
 
+        self.assertTrue(c_tracked.is_dir(), "Files staged in Git after the scan must survive")
         self.assertTrue(c_pin.is_dir(), "Late .keep must protect candidate")
         self.assertTrue(c_lease.is_dir(), "Late lease renewal must protect candidate")
         self.assertTrue(c_newfile.is_dir(), "Concurrent file write since scan must protect candidate")
@@ -1037,6 +1058,76 @@ class AgentGovernorTests(unittest.TestCase):
         ]
         allocated = [Path(p.communicate(timeout=10)[0].strip()) for p in procs]
         self.assertEqual(len(set(allocated)), 4, f"Expected 4 distinct directories, got: {allocated}")
+
+    def test_workspace_only_and_symlinked_work_never_sweep_external_builds(self):
+        project = self._make_git_project("Links")
+        outside = self.root / "external"
+        external_build = outside / "_tests/old/DerivedData"
+        shared_build = self.ai_root / "Data/DerivedDataShared"
+        for build in (external_build, shared_build):
+            build.mkdir(parents=True)
+            (build / "artifact").touch()
+        (project / "work").symlink_to(outside, target_is_directory=True)
+        args = self._gc_args("--workspace-only", "--apply", ref_days=30)
+        report = ag.run_gc(args)
+        self.assertEqual(report["filesystem_items"], 0)
+        self.assertTrue(all(build.is_dir() for build in (external_build, shared_build)))
+        adopt = ag.build_parser().parse_args(["adopt", "--root", str(project), "--home", str(self.home), "--apply"])
+        self.assertIn("skip_symlinked_work_layout", [a["action"] for a in ag.run_adopt(adopt)["actions"]])
+        with self.assertRaises(ag.GovernorError):
+            self._allocate("scratch", ["scratch", "--project", str(project), "--topic", "links"], [])
+        self.assertFalse((outside / "_scratch").exists())
+
+    def test_cross_device_restore_owns_only_its_temporary_copy(self):
+        orig = self.root / "payload"
+        orig.mkdir()
+        (orig / "document").write_text("saved")
+        stager = ag.TrashStager(trash_root=self.trash)
+        staged = stager.stage(orig, "test", "work_scratch")
+        other = self.root / f".agent-governor-restore-{os.getpid()}-0"
+        other.mkdir()
+        (other / "unrelated").write_text("keep")
+        real_rename = os.rename
+
+        def different_volume(src, dst, **kwargs):
+            if Path(src) == staged:
+                raise OSError(errno.EXDEV, "wrong device")
+            return real_rename(src, dst, **kwargs)
+
+        args = ag.build_parser().parse_args(["restore", str(stager.manifest_path), "--apply"])
+        with mock.patch.object(os, "rename", side_effect=different_volume):
+            self.assertEqual(ag.run_restore(args)["restored_count"], 1)
+        self.assertEqual((other / "unrelated").read_text(), "keep")
+        self.assertEqual((orig / "document").read_text(), "saved")
+
+    def test_restore_reports_missing_payload_and_keeps_incomplete_batch(self):
+        stager = ag.TrashStager(trash_root=self.trash)
+        for name in ("present", "lost"):
+            src = self.root / name
+            src.touch()
+            staged = stager.stage(src, "test", "work_scratch")
+        staged.unlink()
+        args = ag.build_parser().parse_args(["restore", str(stager.manifest_path), "--apply"])
+        rep = ag.run_restore(args)
+        self.assertEqual((rep["restored_count"], rep["failed_count"]), (1, 1))
+        self.assertNotIn("restored_at", json.loads(stager.manifest_path.read_text()))
+
+    def test_single_project_without_local_rules_is_one_target_for_all_commands(self):
+        project = self._make_git_project("Standalone")
+        (project / "AGENTS.md").unlink()
+        (project / "src").mkdir()
+        root_args = ["--root", str(project), "--home", str(self.home)]
+        args = ag.build_parser().parse_args(["adopt", *root_args, "--apply"])
+        ag.run_adopt(args)
+        self.assertTrue((project / "work/_scratch").is_dir())
+        self.assertFalse((project / "src/work").exists())
+        self.assertEqual(ag.collect_project_targets(project), [project])
+        legacy = project / "work/historical"
+        legacy.mkdir()
+        self.assertEqual(ag.run_triage(ag.build_parser().parse_args(["triage", *root_args]))["total_legacy_items"], 1)
+        audit = ag.run_audit(ag.build_parser().parse_args(["audit", *root_args]))
+        self.assertEqual(len(audit["projects"]), 1)
+        self.assertEqual(audit["projects"][0]["name"], "Standalone")
 
     def test_restore_retries_partial_batch_and_checks_staged_identity(self):
         stager = ag.TrashStager(trash_root=self.trash)
@@ -1079,10 +1170,14 @@ class AgentGovernorTests(unittest.TestCase):
 
 
     def test_gc_dry_run_never_deletes_ephemeral_simulators(self) -> None:
+        data_path = self.home / "device-data"
+        data_path.mkdir()
+        (self.ai_root / "Data").mkdir()
         fake_sim = {
             "udid": "00000000-1111-2222-3333-444444444444",
             "name": "agent-tmp-iphone",
             "state": "Shutdown",
+            "data_path": str(data_path),
             "size_bytes": 1024,
             "idle_hours": 96.0,
         }
@@ -1104,6 +1199,9 @@ class AgentGovernorTests(unittest.TestCase):
             )
             dry_rep = ag.run_gc(dry_args)
             self.assertEqual(dry_rep["execution"], "dry-run")
+            self.assertFalse((self.home / ".orca/locks").exists())
+            self.assertEqual(dry_rep["filesystem_bytes"], 0)
+            self.assertEqual(dry_rep["reclaimable_bytes"], 1024)
             self.assertEqual(calls, [])
 
             # 2. --apply + --dry-run conflict: dry-run still wins, zero simctl delete calls
@@ -1137,6 +1235,11 @@ class AgentGovernorTests(unittest.TestCase):
                     "--apply",
                 ]
             )
+            with mock.patch.object(ag, "find_lsof_busy_paths", side_effect=[set(), {data_path}]):
+                busy_rep = ag.run_gc(apply_args)
+            self.assertEqual(calls, [], "newly open simulator data blocks deletion after reservation")
+            self.assertEqual(busy_rep["ephemeral_simulators"], [])
+
             apply_rep = ag.run_gc(apply_args)
             self.assertEqual(apply_rep["execution"], "applied")
             self.assertEqual(len(calls), 1)
@@ -1600,6 +1703,17 @@ class AgentGovernorTests(unittest.TestCase):
             dup = [s for s in smells if s.startswith("duplicates_global_rules")]
             self.assertTrue(dup, tmpl)
             self.assertGreaterEqual(dup[0].count(","), 3, dup)
+
+    def test_missing_configured_workspace_never_falls_back_to_another_project(self):
+        fallback = self.home / "AI-Workspace/AI/Projects"
+        fallback.mkdir(parents=True)
+        missing = self.root / "offline-drive"
+        with mock.patch.dict(os.environ, {"AI_VOLUME_PATH": str(missing)}):
+            for explicit in (None, str(missing)):
+                with self.assertRaisesRegex(ag.GovernorError, "unavailable"):
+                    ag.resolve_projects_root(explicit, self.home)
+            self.assertEqual(ag.resolve_projects_root(str(self.projects), self.home), self.projects)
+        self.assertFalse(missing.exists())
 
     def test_open_file_snapshot_prefix_matching_and_failure(self) -> None:
         a = self.root / "a"

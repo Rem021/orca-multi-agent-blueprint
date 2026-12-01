@@ -226,11 +226,18 @@ function CleanupSection(ctx) {
   const interval = Math.round((gov.intervalSec / 3600) * 10) / 10
   const lastRun = gov.historyRuns[0] ?? null
   const menuOpen = ctx.ui.menu === 'gc'
-  const undoable = gov.recentBatches.filter((b) => b.inTrash && !b.restoredAt).length
+  const undoable = snap.counts.trashBatches
   const retireCount = (orcaC.preview?.rows ?? []).filter((r) => r.outcome !== 'kept' || r.reason === 'merged').length
   const trend = gov.trendDays.map((d) => d.reclaimedBytes)
   const nextOpen = Boolean(ctx.ui.expanded.next)
   const candidates = (dry?.candidates ?? []).filter((c) => c.sizeBytes > 0).slice(0, 6)
+
+  const previewProblem = dry && (dry.execution !== 'dry-run' || dry.errors.length > 0)
+  const previewDetails = dry ? [
+    t(`${dry.filesystemItems} 项移入废纸篓 · ${formatBytes(dry.filesystemBytes)}`, `${dry.filesystemItems} to Trash · ${formatBytes(dry.filesystemBytes)}`),
+    dry.ephemeralSimulators.length ? t(`删除 ${dry.ephemeralSimulators.length} 个模拟器`, `delete ${dry.ephemeralSimulators.length} simulators`) : null,
+    dry.launchservicesGhostsCount ? t(`注销 ${dry.launchservicesGhostsCount} 项应用记录`, `unregister ${dry.launchservicesGhostsCount} apps`) : null
+  ].filter(Boolean).join(' · ') : null
 
   const caption = [
     t(`每 ${interval} 小时`, `Every ${interval}h`),
@@ -268,7 +275,7 @@ function CleanupSection(ctx) {
                 label: busyApply ? t('清理中', 'Cleaning') : t('立即清理', 'Clean now'),
                 busy: busyApply,
                 disabled: busyGc && !busyApply,
-                title: t('日常清理：过期缓存、日志与临时目录移入废纸篓，可撤销', 'Daily cleanup to Trash (undoable)'),
+                title: t('按清理计划处理到期文件、模拟器和应用注册记录', 'Apply the daily cleanup plan to expired files, simulators and app registrations'),
                 onClick: () => ctx.a.runGc('daily', true)
               }),
               h(
@@ -300,14 +307,14 @@ function CleanupSection(ctx) {
         Row({
           key: 'next',
           leading: icon('broom', { size: 15 }),
-          title: dry
+          title: previewProblem ? t('清理预览未完成', 'Cleanup preview incomplete') : dry
             ? dry.totalCandidates > 0
               ? t(`下一轮将清理 ${dry.totalCandidates} 项`, `Next run clears ${dry.totalCandidates} items`)
               : t('下一轮没有到期的项目', 'Nothing due next run')
             : t('正在预览下一轮…', 'Previewing next run…'),
-          subtitle: dry
+          subtitle: previewProblem && dry ? dry.errors[0] || dry.execution : dry
             ? dry.totalCandidates > 0
-              ? t(`${formatBytes(dry.reclaimableBytes)} · 移入废纸篓，可撤销`, `${formatBytes(dry.reclaimableBytes)} · to Trash, undoable`)
+              ? previewDetails
               : t(`${dry.protectedSkipsCount} 项受保护已跳过`, `${dry.protectedSkipsCount} protected items skipped`)
             : null,
           trailing: candidates.length ? icon('chevronDown', { size: 14, class: cx(['chev', { open: nextOpen }]) }) : null,

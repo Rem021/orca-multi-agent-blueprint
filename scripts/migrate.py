@@ -635,11 +635,15 @@ def sqlite_online_backup(
         and not src_wal.exists()
         and not src_journal.exists()
         and dst_db.is_file()
-        and not Path(str(dst_db) + "-wal").exists()
+        and not any(Path(str(dst_db) + suffix).exists() for suffix in ("-wal", "-journal"))
     ):
         try:
             dst_size = dst_db.stat().st_size
-            if _source_signature(src_db) == prev_meta["source"] and dst_size == prev_meta.get("size_bytes"):
+            if (
+                _source_signature(src_db) == prev_meta["source"]
+                and dst_size == prev_meta.get("size_bytes")
+                and compute_sha256(dst_db) == prev_meta["sha256"]
+            ):
                 return {
                     "status": "ok",
                     "integrity": "ok",
@@ -683,7 +687,7 @@ def sqlite_online_backup(
         digest = compute_sha256(tmp_db)
 
         # 3. Copy to the snapshot volume, confirm the bytes arrived intact, then swap it in
-        shutil.copyfile(tmp_db, staged)
+        copy_private(tmp_db, staged)
         if compute_sha256(staged) != digest:
             return failed("copy_verification_mismatch")
         if not had_wal:

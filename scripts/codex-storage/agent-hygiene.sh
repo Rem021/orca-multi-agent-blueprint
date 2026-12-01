@@ -7,7 +7,7 @@
 # 2. `agent-governor gc --mode daily` at most every AGENT_HYGIENE_GC_INTERVAL_SEC (default 4 h; 0 runs
 #    it every hour), and only while the workspace volume is ready. It moves expired work/_scratch
 #    (>3 d), work/_tests (>7 d), stale DerivedData (>12 h), idle XCTest runners, profile .tmp/snapshots,
-#    excess .bak files and idle ephemeral simulators into ~/.Trash/agent-governor-*.
+#    excess .bak files into same-volume Trash. Eligible idle simulators are deleted separately.
 #    AGENT_GOVERNOR_GC_ARGS adds arguments; it does not bypass the interval.
 source "$(dirname "$0")/lib.sh"
 N=agent-hygiene
@@ -151,9 +151,18 @@ except Exception:
 errors = d.get("errors") or []
 cnt = int(d.get("total_candidates", 0))
 ls_cnt = len(d.get("launchservices_ghosts") or [])
-done = "Cache GC: reclaimed {} item(s) ({}){}, {} protected item(s) skipped".format(
-    max(0, cnt - ls_cnt), d.get("reclaimable_human", "0 B"),
-    f", unregistered {ls_cnt} ghost app(s)" if ls_cnt else "", d.get("protected_skips_count", 0))
+sims = len(d.get("ephemeral_simulators") or [])
+fs_count = d.get("filesystem_items", max(0, cnt - ls_cnt - sims))
+done = f"Cache GC: moved {fs_count} item(s) to Trash"
+if not sims and d.get("reclaimable_human"):
+    done += " ({})".format(d["reclaimable_human"])
+elif "filesystem_bytes" in d:
+    done += " ({:,} B)".format(d["filesystem_bytes"])
+if sims:
+    done += f", deleted {sims} simulator(s)"
+if ls_cnt:
+    done += f", unregistered {ls_cnt} ghost app(s)"
+done += ", {} protected item(s) skipped".format(d.get("protected_skips_count", 0))
 if execution == "applied" and not errors:
     print("ok"); print(done)
 elif execution == "applied":

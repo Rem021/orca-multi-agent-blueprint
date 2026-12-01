@@ -1,4 +1,5 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { parseGcReport } from './collectors.ts'
 import type {
   FastTelemetry,
   HealthTelemetry,
@@ -152,6 +153,8 @@ function makeMockCollector(overrides: {
         gcDryRun: {
           mode: 'daily',
           execution: 'dry-run',
+          filesystemItems: 2,
+          filesystemBytes: 50 * 1024 ** 2,
           totalCandidates: 2,
           reclaimableBytes: 50 * 1024 ** 2,
           reclaimableHuman: '50.0 MiB',
@@ -242,6 +245,8 @@ function makeMockCollector(overrides: {
       return {
         mode,
         execution: apply ? 'applied' : 'dry-run',
+        filesystemItems: 1,
+        filesystemBytes: 10 * 1024 ** 2,
         totalCandidates: 1,
         reclaimableBytes: 10 * 1024 ** 2,
         reclaimableHuman: '10.0 MiB',
@@ -407,6 +412,44 @@ describe('Workspace Ops Radar worker', () => {
       const summary = await worker.command('ops.summary')
       assert.equal(typeof summary, 'string')
       assert.ok(String(summary).includes('Ops Radar'))
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('cleanup receipts separate staged files, simulator deletions and app unregistrations', async () => {
+    // Older governors lack the new aggregate fields. Count before the 40-row panel cap.
+    const files = Array.from({ length: 41 }, () => ({ size_bytes: 8 }))
+    const parsed = parseGcReport({ execution: 'applied', candidates: files, total_candidates: 43,
+      ephemeral_simulators: [{ name: 'sim' }], launchservices_ghosts: ['ghost'] })
+    assert.equal(parsed.filesystemItems, 41)
+    assert.equal(parsed.filesystemBytes, 328)
+    assert.equal(parsed.candidates.length, 40)
+
+    const collector = makeMockCollector()
+    collector.runGovernorGc = async () => ({ ...parsed, filesystemItems: 0, filesystemBytes: 0, manifestPath: 'external-only' })
+    const worker = await mountWorker({ default: createWorker(() => collector), deactivate }, {
+      host: mockHost({ capabilities: CAPABILITIES, settings: { botAlertMode: 'manual' },
+        results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } } }),
+      events: ['workspace.created', 'workspace.removed', 'agent.status.changed'],
+      commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot']
+    })
+    try {
+      const applied = await worker.request('ops.runGc', { mode: 'daily', apply: true })
+      assert.equal(applied.lastActionNotice?.undo, null)
+      assert.match(applied.lastActionNotice?.message ?? '', /删除 1 个模拟器/)
+      assert.match(applied.lastActionNotice?.message ?? '', /注销 1 项应用记录/)
+      assert.equal(applied.cleanup.governor.dryRun, null)
+      collector.runGovernorGc = async () => ({ ...parsed, execution: 'skipped-locked' })
+      const skipped = await worker.request('ops.runGc', { mode: 'daily', apply: true })
+      assert.equal(skipped.lastActionNotice?.tone, 'warning')
+      assert.equal(skipped.cleanup.governor.lastManualGcAt, applied.cleanup.governor.lastManualGcAt)
+      collector.runGovernorGc = async () => { throw new Error('governor unavailable') }
+      await assert.rejects(worker.request('ops.runGc', { mode: 'deep', apply: true }))
+      const afterFailure = await worker.request('ops.snapshot')
+      assert.ok(!afterFailure.busyActions.includes('gc:deep:apply'))
+      // The panel bridge carries JSON, including requests from older or malformed callers.
+      await assert.rejects(worker.request('ops.runGc', { mode: 'daily', apply: 'false' as unknown as boolean }), /boolean/)
     } finally {
       await worker.deactivate()
     }
@@ -796,8 +839,20 @@ describe('Workspace Ops Radar worker', () => {
       settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
       results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } }
     })
+    const collector = makeMockCollector({ jobState: 'warn' })
+    const originalFast = collector.collectFast.bind(collector)
+    collector.collectFast = async (fallback) => {
+      const fast = await originalFast(fallback)
+      const batch = fast.trashBatches[0]
+      batch.items = Array.from({ length: 53 }, (_, index) => ({
+        index, originalPath: `/data/item-${index}`, stagedPath: `/trash/item-${index}`,
+        category: 'work_tests', reason: 'expired', sizeBytes: 1, stagedAt: null, project: null
+      }))
+      batch.totalItems = batch.items.length
+      return fast
+    }
     const worker = await mountWorker(
-      { default: createWorker(() => makeMockCollector({ jobState: 'warn' })), deactivate },
+      { default: createWorker(() => collector), deactivate },
       { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
     )
     try {
@@ -811,8 +866,14 @@ describe('Workspace Ops Radar worker', () => {
       const unmuted = (await worker.request('ops.muteAlert', { fingerprint: fp, muted: false })) as OpsSnapshot
       assert.ok(unmuted.alerts.some((a) => a.fingerprint === fp))
 
-      const items = (await worker.request('ops.batchItems', { id: before.cleanup.governor.recentBatches[0].id })) as { items: unknown[] }
-      assert.ok(Array.isArray(items.items))
+      const batch = before.cleanup.governor.recentBatches[0]
+      const first = await worker.request('ops.batchItems', { id: batch.id })
+      assert.equal(batch.items.length, 6)
+      assert.equal(first.items.length, 25)
+      assert.equal(first.nextOffset, 25)
+      const last = await worker.request('ops.batchItems', { id: batch.id, offset: 50 })
+      assert.deepEqual(last.items.map((item) => item.index), [50, 51, 52])
+      assert.equal(last.nextOffset, null)
     } finally {
       await worker.deactivate()
     }

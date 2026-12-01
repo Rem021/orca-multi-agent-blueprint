@@ -59,11 +59,12 @@ declare module 'node:fs/promises' {
   export function realpath(path: string): Promise<string>
   export function stat(path: string): Promise<Stats>
   export function lstat(path: string): Promise<Stats>
+  export function mkdtemp(prefix: string): Promise<string>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function writeFile(
     path: string,
     data: string,
-    options?: 'utf8' | { encoding?: 'utf8'; mode?: number }
+    options?: 'utf8' | { encoding?: 'utf8'; mode?: number; flag?: string }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>

@@ -419,6 +419,21 @@ class TestMigrationSafety(unittest.TestCase):
             self.assertEqual(check.execute("SELECT v FROM t WHERE id = 1").fetchone()[0], "changed")
             check.close()
 
+    def test_same_size_damage_to_previous_sqlite_copy_is_repaired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "live.sqlite"
+            dst = Path(tmp) / "snapshot/live.sqlite"
+            cache = Path(tmp) / "cache"
+            self._make_db(src, 5)
+            first = migrate.sqlite_online_backup(src, dst, cache_root=cache)
+            with dst.open("r+b") as stream:
+                stream.write(b"damaged header")
+            result = migrate.sqlite_online_backup(src, dst, first, cache_root=cache)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(migrate.compute_sha256(dst), result["sha256"])
+            self.assertTrue(migrate.verify_sqlite_quick_check(dst)[0])
+            self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+
     def test_snapshot_origin_detection(self):
         foreign = migrate.snapshot_is_foreign
         self.assertFalse(foreign({}, "A", "m1"))

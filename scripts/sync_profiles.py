@@ -83,6 +83,18 @@ def shipped_legacy(directory, name):
     return hashlib.sha256(doc.read_bytes()).hexdigest() in RETIRED_SKILLS[name]
 
 
+def shared_skill_names(directory):
+    """Discover loadable shared skills, excluding replaced stock skills and internal aliases."""
+    if not directory.is_dir():
+        return []
+    unified = (directory / "orca-workspace/SKILL.md").is_file()
+    return sorted(
+        item.name for item in directory.iterdir()
+        if not item.name.startswith(".") and item.name not in {"synced", "computer-use"}
+        and (item / "SKILL.md").is_file() and not (unified and shipped_legacy(item, item.name))
+    )
+
+
 def load_json(path: Path):
     """Parsed JSON object of `path`, or None when it is unreadable or not an object.
 
@@ -506,14 +518,7 @@ def main() -> int:
         for legacy_name in RETIRED_SKILLS:
             retire_legacy_skill(agents_skills, legacy_name)
 
-    shared_skills = [
-        d.name for d in sorted(agents_skills.iterdir())
-        if (d.is_dir() or d.is_symlink())
-        and (d / "SKILL.md").is_file()
-        and not d.name.startswith(".")
-        and d.name not in {"synced", "computer-use"}
-        and not (has_unified and shipped_legacy(d, d.name))
-    ] if agents_skills.is_dir() else []
+    shared_skills = shared_skill_names(agents_skills)
 
     # 1a. Antigravity skill directories (real copies so realpath() stays inside Antigravity workspaces)
     if "antigravity" in agents:
@@ -557,24 +562,27 @@ def main() -> int:
                 shutil.copy2(src, dest)
 
     # Global rule files of runtimes that keep their own copy (only where the runtime's directory exists)
-    base_gemini_md = home / ".gemini/GEMINI.md"
-    chat_gemini_md = orca_dir / "antigravity-chat/GEMINI.md"
-    acp_gemini_md = orca_dir / "antigravity-chat/antigravity-acp/GEMINI.md"
-    if base_gemini_md.is_file() and chat_gemini_md.parent.is_dir():
-        sync_copy(base_gemini_md, chat_gemini_md, "sync_antigravity_chat_gemini_md")
-    effective_chat_md = base_gemini_md if (base_gemini_md.is_file() and chat_gemini_md.parent.is_dir()) else chat_gemini_md
-    if effective_chat_md.is_file() and acp_gemini_md.parent.is_dir():
-        sync_copy(effective_chat_md, acp_gemini_md, "sync_antigravity_acp_gemini_md")
-    for extra_gemini in [home / ".gemini/antigravity/GEMINI.md", home / ".gemini/antigravity-cli/GEMINI.md"]:
-        if base_gemini_md.is_file() and extra_gemini.parent.is_dir():
-            sync_copy(base_gemini_md, extra_gemini, "sync_gemini_md")
+    if "antigravity" in agents:
+        base_gemini_md = home / ".gemini/GEMINI.md"
+        chat_gemini_md = orca_dir / "antigravity-chat/GEMINI.md"
+        acp_gemini_md = orca_dir / "antigravity-chat/antigravity-acp/GEMINI.md"
+        if base_gemini_md.is_file() and chat_gemini_md.parent.is_dir():
+            sync_copy(base_gemini_md, chat_gemini_md, "sync_antigravity_chat_gemini_md")
+        effective_chat_md = base_gemini_md if (base_gemini_md.is_file() and chat_gemini_md.parent.is_dir()) else chat_gemini_md
+        if effective_chat_md.is_file() and acp_gemini_md.parent.is_dir():
+            sync_copy(effective_chat_md, acp_gemini_md, "sync_antigravity_acp_gemini_md")
+        for extra_gemini in [home / ".gemini/antigravity/GEMINI.md", home / ".gemini/antigravity-cli/GEMINI.md"]:
+            if base_gemini_md.is_file() and extra_gemini.parent.is_dir():
+                sync_copy(base_gemini_md, extra_gemini, "sync_gemini_md")
     rt_agents_md = orca_dir / "codex-runtime-home/home/AGENTS.md"
-    if (home / ".codex/AGENTS.md").is_file() and rt_agents_md.parent.is_dir():
+    if "codex" in agents and (home / ".codex/AGENTS.md").is_file() and rt_agents_md.parent.is_dir():
         sync_copy(home / ".codex/AGENTS.md", rt_agents_md, "sync_codex_runtime_agents_md")
 
     # 2. Claude profiles (MCP + pointer-only CLAUDE.md so Claude Core deduplicates ~/.claude/CLAUDE.md by path)
+    claude_homes = sorted(p for p in (orca_dir / "claude-profiles").glob("*/home") if p.is_dir())
+    codex_homes = sorted(p for p in (orca_dir / "codex-accounts").glob("*/home") if p.is_dir())
     if "claude" in agents:
-        for prof_home in sorted((orca_dir / "claude-profiles").glob("*/home")):
+        for prof_home in claude_homes:
             if (home / ".claude/CLAUDE.md").is_file():
                 target_cm = prof_home / "CLAUDE.md"
                 current_rules = ""
@@ -591,15 +599,27 @@ def main() -> int:
                         atomic_write_text(target_cm, CLAUDE_PROFILE_POINTER + "\n", 0o644)
             if (home / ".claude/skills").is_dir():
                 link_skill(prof_home, "skills", home / ".claude/skills")
+                profile_skills = prof_home / "skills"
+                if profile_skills.is_dir() and not profile_skills.is_symlink():
+                    prune_broken_symlinks(profile_skills)
+                    for name in shared_skills:
+                        link_skill(profile_skills, name, agents_skills / name)
 
             cj = prof_home / ".claude.json"
-            if enable_xcode_mcp and cj.is_file():
-                data = load_json(cj)
+            if enable_xcode_mcp:
+                if cj.is_file():
+                    data = load_json(cj)
+                elif cj.exists() or cj.is_symlink():
+                    data = None
+                else:
+                    data = {}
                 if data is None:
                     skipped.append({"file": str(cj), "reason": "invalid JSON"})
                 else:
                     mcp = data.setdefault("mcpServers", {})
-                    if isinstance(mcp, dict) and "xcode" not in mcp:
+                    if not isinstance(mcp, dict):
+                        skipped.append({"file": str(cj), "reason": "unexpected structure at mcpServers"})
+                    elif "xcode" not in mcp:
                         actions.append({"action": "claude_xcode_mcp", "file": str(cj)})
                         if apply:
                             mcp["xcode"] = {"type": "stdio", "command": "/usr/bin/xcrun", "args": ["mcpbridge"], "env": {}}
@@ -614,7 +634,7 @@ def main() -> int:
         f'command = "/usr/bin/xcrun"\n'
         f'args = ["mcpbridge"]\n'
     )
-    for acct_home in (sorted((orca_dir / "codex-accounts").glob("*/home")) if "codex" in agents else []):
+    for acct_home in (codex_homes if "codex" in agents else []):
         if (home / ".codex/AGENTS.md").is_file():
             link_skill(acct_home, "AGENTS.md", home / ".codex/AGENTS.md")
         if (home / ".codex/hooks.json").is_file() and not (acct_home / "hooks.json").is_file():
@@ -622,16 +642,21 @@ def main() -> int:
             if apply:
                 shutil.copy2(home / ".codex/hooks.json", acct_home / "hooks.json")
         cfg = acct_home / "config.toml"
-        if enable_xcode_mcp and cfg.is_file():
+        if enable_xcode_mcp:
             try:
-                text = cfg.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                if cfg.is_file():
+                    text = cfg.read_text(encoding="utf-8")
+                elif cfg.exists() or cfg.is_symlink():
+                    raise ValueError("not a regular configuration file")
+                else:
+                    text = ""
+            except (OSError, ValueError) as exc:
                 skipped.append({"file": str(cfg), "reason": str(exc)})
                 text = None
             if text is not None and toml_is_valid(text) is False:
                 skipped.append({"file": str(cfg), "reason": "invalid TOML"})
             elif text is not None and not toml_defines(text, ("mcp_servers", "xcode")):
-                new_text = text.rstrip() + "\n" + xcode_toml
+                new_text = text.rstrip() + "\n" + xcode_toml if text else xcode_toml.lstrip("\n")
                 if toml_is_valid(new_text) is False:
                     skipped.append({"file": str(cfg), "reason": "adding [mcp_servers.xcode] would make it invalid TOML"})
                 else:
@@ -747,7 +772,7 @@ def main() -> int:
             write_json(path, data)
 
     claude_selected = "claude" in agents
-    for sf in [home / ".claude/settings.json"] + sorted((orca_dir / "claude-profiles").glob("*/home/settings.json")):
+    for sf in [home / ".claude/settings.json"] + [account / "settings.json" for account in claude_homes]:
         if not claude_selected and enable_guard:
             break  # an agent left out of WORKER_AGENTS is only ever cleaned up, never configured
         on = guard_on("claude")
@@ -758,7 +783,7 @@ def main() -> int:
         ]
         if claude_selected:
             plan.append(("update_claude_session_hygiene", ("hooks",), "SessionEnd", session_spec, enable_session_gc))
-        update_hook_file(sf, plan)
+        update_hook_file(sf, plan, create_if_missing=True)
         if claude_selected:
             ensure_claude_agents_md_mode(sf)
 
@@ -766,10 +791,11 @@ def main() -> int:
         """Files whose guard hook is reconciled: all of them to remove it, a selected agent's to add it."""
         return files if (not enable_guard or agent in agents) else []
 
-    for hf in guard_files("codex", [home / ".codex/hooks.json"] + sorted((orca_dir / "codex-accounts").glob("*/home/hooks.json"))):
+    for hf in guard_files("codex", [home / ".codex/hooks.json"] + [account / "hooks.json" for account in codex_homes]):
         # Codex runs a new or changed hook only after the user approves it in Codex's /hooks screen.
         update_hook_file(hf, [("update_codex_guard", ("hooks",), "PreToolUse",
-                               guard_spec(None, GUARD_TIMEOUT_SECONDS), guard_on("codex"))])
+                               guard_spec(None, GUARD_TIMEOUT_SECONDS), guard_on("codex"))],
+                         create_if_missing=True)
 
     # Antigravity groups hooks by owner; include view_file / client_view_file so binary/oversized reads cannot
     # trigger mid-turn CORTEX_STEP_STATUS_CLEARED and strip parallel Gemini thought_signature blobs.

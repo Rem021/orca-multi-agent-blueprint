@@ -17,12 +17,32 @@ import test_device as device
 class SimulatorTests(unittest.TestCase):
     target = "AAAAAAAA-BBBB-CCCC-DDDD-FFFFFFFFFFFF"
 
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home_patch = mock.patch.dict(os.environ, {"HOME": temp.name})
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.home = Path(temp.name)
+
+    def test_receipt_survives_cleanup_failure_and_matches_created_device(self):
+        args = argparse.Namespace(type="phone", runtime=None)
+        with mock.patch.object(device.subprocess, "check_output", return_value=self.target) as create, \
+             mock.patch.object(device, "run_test", return_value=0), \
+             mock.patch.object(device, "dispose_simulator", side_effect=OSError("device busy")):
+            with self.assertRaisesRegex(OSError, "device busy"):
+                device.simulator(args, ["test"], lambda: None)
+        receipt = self.home / ".orca/test-devices/simulators" / f"{self.target}.json"
+        self.assertEqual(json.loads(receipt.read_text()), {"schema": "agent-test-device/simulator-v1",
+                         "name": create.call_args.args[0][3], "udid": self.target})
+
     def test_test_failure_uses_booted_id_and_triggers_cleanup(self):
         args = argparse.Namespace(type="phone", runtime="runtime")
         with mock.patch.object(device.subprocess, "check_output", return_value=self.target), \
              mock.patch.object(device, "run_test", side_effect=[0, 17]) as run, \
              mock.patch.object(device, "dispose_simulator") as dispose:
             self.assertEqual(device.simulator(args, ["test"], lambda: None), 17)
+        self.assertEqual(list((self.home / ".orca/test-devices/simulators").iterdir()), [])
         boot, test = run.call_args_list
         self.assertEqual(boot.args[0], device.SIMCTL + ["bootstatus", self.target, "-b"])
         self.assertEqual(test.args[1]["AGENT_TEST_UDID"], self.target)

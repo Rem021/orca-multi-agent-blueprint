@@ -571,8 +571,13 @@ fi
 
 # 5. Install Orca Built-in Skills, Guardrails & Unified orca-workspace Skill
 echo "--> Step 4/8: Installing Orca built-in skills, PreToolUse guardrail & unified orca-workspace skill..."
-if [[ "$MODE" == "apply" && -x "/Applications/Orca.app/Contents/Resources/bin/orca" && ! -d "${HOME}/.agents/skills/orca-cli" ]]; then
-  /Applications/Orca.app/Contents/Resources/bin/orca skills install >/dev/null 2>&1 || true
+orca_bin="${ORCA_CLI_COMMAND:-/Applications/Orca.app/Contents/Resources/bin/orca}"
+if command -v "$orca_bin" >/dev/null; then
+  skill_args=(--skill orca-cli --skill orca-computer-use --skill orca-emulator --skill orchestration --agent universal)
+  [[ "$MODE" == "dry-run" ]] && skill_args+=(--dry-run)
+  "$orca_bin" skills install "${skill_args[@]}"
+else
+  echo "Orca CLI unavailable; skipping bundled skills."
 fi
 run_step "mkdir -p ~/.agents/skills/orca-workspace"
 if [[ "$MODE" == "apply" ]]; then
