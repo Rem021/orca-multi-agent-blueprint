@@ -222,6 +222,10 @@ agent-governor audit                          # rule-file budgets, skills, proje
 
 `gc` skips anything tracked by Git, open by a process, leased by a live task, marked `.keep`/`.pinned`, or under
 `work/retained/`. It runs every few hours from the `agent-hygiene` job.
+Use `agent-governor gc --workspace-only --json` to preview workspace files. An applied report gives the
+file count and bytes moved to the Trash in `filesystem_items` and `filesystem_bytes`. Simulator deletions
+and LaunchServices changes are reported separately. Undo restores the files. The default simulator sweep
+also checks the device ID and name against the receipt written by `agent-test-device`.
 
 ```bash
 agent-test-device simulator --type com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro -- ./run-ui-tests

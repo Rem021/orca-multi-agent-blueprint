@@ -48,6 +48,9 @@ describe('panel view model', () => {
     assert.equal(deriveStatus(snapshot({ alerts: [alert('a', 'warning'), alert('b', 'critical')] }), now).tone, 'danger')
     assert.equal(deriveStatus(snapshot({ alerts: [{ ...alert('b', 'critical'), dismissed: true }] }), now).tone, 'ok')
     assert.equal(deriveStatus(null, now).tone, 'muted')
+    const stale = deriveStatus(snapshot({ status: 'degraded', error: 'collector timeout' }), now)
+    assert.equal(stale.tone, 'attn')
+    assert.equal(stale.sub, 'collector timeout')
   })
 
   test('inbox puts critical alerts first, then new replies, then agents waiting on you', () => {

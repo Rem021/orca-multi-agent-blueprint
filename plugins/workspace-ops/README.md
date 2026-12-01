@@ -55,8 +55,10 @@ the window ends) and the refresh interval live in the plugin's own settings and 
   with enter/leave and reorder animations. `lib/model.js` derives everything the views show;
   `views/` holds the home page, the detail pages, settings and shared UI. Colours come from
   Orca's theme variables, so light, dark and custom themes all work.
-- Nothing is deleted outright: cleanups move files to the Trash with a manifest that **Undo**
-  restores; archiving writes a Git bundle and snapshot into `AI/Archive/` and keeps the worktree;
+- Cleanup moves eligible files to the Trash. **Undo** restores the files recorded in the manifest.
+  Enabled device and LaunchServices sweeps also delete eligible simulators or unregister app records.
+  The panel reports those actions separately. Archiving writes a snapshot and, for Git worktrees,
+  a bundle into `AI/Archive/` and keeps the worktree.
   `.keep` toggles are limited to `work/` subfolders, `AI/Data` and DerivedData.
 
 ## Load into Orca (local development)

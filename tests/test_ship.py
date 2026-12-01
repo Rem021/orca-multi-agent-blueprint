@@ -128,6 +128,8 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(ship.github_slug("https://github.com/example-org/sample-app.git"), "example-org/sample-app")
         self.assertEqual(ship.github_slug("git@github.com:example-org/home_lab-v2.git\n"), "example-org/home_lab-v2")
         self.assertIsNone(ship.github_slug("/Volumes/x/repo.git"))
+        self.assertIsNone(ship.github_slug("/checkout/github.com/example/repo"))
+        self.assertEqual(ship.github_slug("ssh://git@github.com/example/repo.git"), "example/repo")
 
     def _make_fixture(self, name):
         root = tempfile.mkdtemp(prefix=name + "-", dir=self._tmp)
@@ -154,6 +156,29 @@ class ShipTest(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
         return rc, buf.getvalue()
+
+    def test_ship_refuses_unreadable_policy_and_checks_every_push_destination(self):
+        from unittest import mock
+
+        main, wt = self._make_fixture("deny")
+        for malformed in ('{', '[]', '{"_deny_repos":"not a list"}'):
+            with open(ship.CONFIG, "w") as file:
+                file.write(malformed)
+            self.assertEqual(self._run_ship_in(wt, ["--dry-run"])[0], 2)
+        ship.git(main, "remote", "add", "origin", "https://github.com/Example/Repo.git")
+        with open(ship.CONFIG, "w") as file:
+            file.write('{"_deny_repos":["example/repo"]}')
+        with mock.patch.object(ship, "gh_json") as github:
+            code, message = self._run_ship_in(wt, ["--dry-run"])
+            self.assertEqual(code, 2)
+            self.assertIn("excluded", message)
+            os.unlink(ship.CONFIG)
+            for dest in ("git@github.com:Example/Repo.git", "git@github.com:Else/Repo.git"):
+                ship.git(main, "remote", "set-url", "--add", "--push", "origin", dest)
+            code, message = self._run_ship_in(wt, ["--dry-run"])
+            self.assertEqual(code, 2)
+            self.assertIn("push destination", message)
+            github.assert_not_called()
 
     def test_local_only_repo_fast_forward_and_high_risk_hold(self):
         main_repo, wt_repo = self._make_fixture("ff")
@@ -587,6 +612,69 @@ class ShipTest(unittest.TestCase):
         for path, line in [("tests/test_ml.py", "model.fit(x, y)"), ("src/app.py", "@pytest." + "mark.skip")]:
             self.assertFalse(ship.scan_test_skip_additions("+++ b/%s\n+%s\n" % (path, line)), (path, line))
 
+    def test_queued_merge_preserves_branch_until_exact_head_is_confirmed(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        main, work = self._make_fixture("merge-queue")
+        remote = os.path.join(self._tmp, "queue.git")
+        subprocess.check_call(["git", "init", "-q", "--bare", "-b", "main", remote])
+        ship.git(main, "remote", "add", "origin", remote)
+        ship.git(main, "push", "-q", "origin", "main")
+        self._commit(work, {"app.py": "x = 2\n"}, "update")
+        head = ship.git(work, "rev-parse", "HEAD").stdout.strip()
+        receipt = {"state": "OPEN", "headRefOid": head}
+        ref = "refs/heads/codex/feat"
+        run = ship.run
+
+        def gh_json(cmd):
+            if cmd[:2] == ["pr", "list"]:
+                return [{"number": 7, "url": "https://github.com/example/repo/pull/7", "baseRefName": "main"}]
+            self.assertEqual(cmd[:2], ["pr", "view"])
+            return receipt
+
+        def handle(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                if receipt == {"state": "MERGED", "headRefOid": head}:
+                    ship.git(remote, "update-ref", "refs/heads/main", head)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return run(cmd, **kwargs)
+
+        args = SimpleNamespace(no_merge=False, force_merge=False, dry_run=False, check=None, method=None)
+        with mock.patch.object(ship, "acquire_lock"), mock.patch.object(ship, "wait_for_ci"), \
+                mock.patch.object(ship, "gh_json", side_effect=gh_json), mock.patch.object(ship, "run", side_effect=handle), \
+                mock.patch.object(ship, "orca_status") as status, mock.patch.object(ship, "say"):
+            for receipt["state"], receipt["headRefOid"] in (("OPEN", head), ("MERGED", "different")):
+                with self.assertRaises(ship.Stop) as stop:
+                    ship._ship_github_locked(args, work, "codex/feat", "example/repo", {"allow_squash_merge": True}, "main", None)
+                self.assertEqual(stop.exception.code, 6)
+                status.assert_called_with(work, pr=7, status="in-review", unread=True)
+                self.assertEqual(ship.git(remote, "rev-parse", ref).stdout.strip(), head)
+                self.assertEqual(ship.git(work, "symbolic-ref", "HEAD").stdout.strip(), ref)
+
+            receipt.update(state="MERGED", headRefOid=head)
+            self.assertEqual(ship._ship_github_locked(args, work, "codex/feat", "example/repo",
+                                                      {"allow_squash_merge": True}, "main", None), 0)
+            status.assert_called_with(work, pr=7, status="completed")
+            self.assertNotEqual(ship.git(remote, "show-ref", "--verify", ref, check=False).returncode, 0)
+            self.assertNotEqual(ship.git(work, "show-ref", "--verify", ref, check=False).returncode, 0)
+
+    def test_merge_cleanup_preserves_a_new_commit_on_the_remote_and_in_the_worktree(self):
+        main, work = self._make_fixture("late-work")
+        remote = os.path.join(self._tmp, "late-work.git")
+        subprocess.check_call(["git", "init", "-q", "--bare", "-b", "main", remote])
+        ship.git(main, "remote", "add", "origin", remote)
+        head = ship.git(work, "rev-parse", "HEAD").stdout.strip()
+        ship.git(main, "push", "-q", "origin", "main")
+        self._commit(work, {"app.py": "x = 2\n"}, "later change")
+        ship.git(work, "push", "-q", "origin", "HEAD:refs/heads/codex/feat")
+        with redirect_stdout(io.StringIO()):
+            ship.cleanup_merged_branch(work, "codex/feat", head, "main")
+        current = ship.git(work, "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(current, head)
+        self.assertEqual(ship.git(work, "symbolic-ref", "HEAD").stdout.strip(), "refs/heads/codex/feat")
+        self.assertEqual(ship.git(remote, "rev-parse", "refs/heads/codex/feat").stdout.strip(), current)
+
     def test_ci_checks_are_awaited_even_without_workflows(self):
         from unittest import mock
 
@@ -642,6 +730,8 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(scenario('[{"name":"ci","bucket":"pass"},{"name":"e2e","bucket":"fail"}]'), 6)
         self.assertEqual(scenario('[{"name":"ci","bucket":"pending"}]'), 6, "still pending after re-checks")
         self.assertEqual(scenario("not json"), 6, "unreadable check list fails closed")
+        self.assertEqual(scenario('[null]'), 6)
+        self.assertEqual(scenario('[{"bucket":"pass"},null]'), 6)
 
     def test_unexpected_errors_and_missing_tools_map_to_documented_codes(self):
         from unittest import mock

@@ -1037,6 +1037,12 @@ export function buildStatusBarState(snapshot: OpsSnapshot, nowMs: number): {
       tooltip: `Workspace Ops Radar: ${crit} critical, ${warn} warning · Next GC ${cd}${freeStr ? ` · ${freeStr}` : ''}`
     }
   }
+  if (snapshot.status === 'error' || snapshot.status === 'degraded') {
+    return { text: 'Ops · telemetry', icon: 'warning', tone: 'warning', tooltip: snapshot.error ?? 'Telemetry unavailable' }
+  }
+  if (snapshot.status === 'loading') {
+    return { text: 'Ops · loading', icon: 'gauge', tone: 'neutral', tooltip: 'Collecting workspace telemetry' }
+  }
   if (warn > 0 || waiting > 0) {
     const badge = waiting > 0 ? `${waiting} wait` : `${warn} warn`
     return {

@@ -226,11 +226,11 @@ archive-worktree $worktree_path $topic: verify-volume
         exit 1
     fi
     dest="{{volume_path}}/AI/Archive/$(date +%Y-%m-%d)-${topic}"
-    if [[ -e "$dest" ]]; then
-        echo "❌ $dest already exists; pick another topic so no archive is overwritten" >&2
+    mkdir -p "${dest:h}"
+    if ! mkdir "$dest"; then
+        echo "❌ Could not reserve $dest; check access or pick another topic" >&2
         exit 1
     fi
-    mkdir -p "$dest"
     if git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         git -C "$wt" bundle create "$dest/repo.bundle" --all
         git -C "$wt" bundle verify "$dest/repo.bundle" >/dev/null

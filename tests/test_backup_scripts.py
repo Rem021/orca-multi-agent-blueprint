@@ -716,7 +716,7 @@ class TestAgentHygieneScript(BackupScriptCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rec = self.receipt("agent-hygiene")
         self.assertEqual(rec["state"], "ok", rec)
-        self.assertIn("reclaimed 1 item(s)", rec["message"])
+        self.assertIn("moved 1 item(s) to Trash", rec["message"])
         self.assertFalse(stale.exists(), "expired _scratch item should be moved to Trash")
         self.assertTrue(fresh.exists(), "fresh _scratch item must stay")
         self.assertTrue(legacy.exists(), "grandfathered legacy work/ folder must never be touched")
@@ -808,13 +808,13 @@ class TestAgentHygieneScript(BackupScriptCase):
         r1 = self.run_zsh(self.agents / "agent-hygiene.sh")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertTrue((self.status / ".agent-gc.stamp").is_file())
-        self.assertIn("Cache GC: reclaimed", self.receipt("agent-hygiene")["message"])
+        self.assertIn("Cache GC: moved", self.receipt("agent-hygiene")["message"])
 
         r2 = self.run_zsh(self.agents / "agent-hygiene.sh")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         msg = self.receipt("agent-hygiene")["message"]
         self.assertIn("min ago); next GC within", msg)
-        self.assertIn("Cache GC: reclaimed", msg, "the throttled run repeats the last GC result")
+        self.assertIn("Cache GC: moved", msg, "the throttled run repeats the last GC result")
 
 
 class TestAgentHygieneDecoupling(BackupScriptCase):
@@ -872,6 +872,15 @@ class TestAgentHygieneDecoupling(BackupScriptCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(rec["state"], "warn")
         self.assertIn("1 item(s) failed", rec["message"])
+
+    def test_gc_receipt_distinguishes_files_from_deleted_simulators_and_registrations(self):
+        self.report.write_text(json.dumps({
+            "execution": "applied", "total_candidates": 6, "ephemeral_simulators": [{"udid": "sim"}],
+            "launchservices_ghosts": ["first", "second"], "errors": [],
+        }))
+        r, rec = self.run_hygiene()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("moved 3 item(s) to Trash, deleted 1 simulator(s), unregistered 2 ghost app(s)", rec["message"])
 
     def test_skipped_locked_gc_is_ok(self):
         self.gc_report("skipped-locked")

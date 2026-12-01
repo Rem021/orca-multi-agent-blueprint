@@ -62,6 +62,9 @@ export function deriveStatus(snap, now) {
   if (crit > 0) {
     return { tone: 'danger', icon: 'alertCircle', title: t(`${crit} 项紧急问题`, `${crit} critical issue${crit > 1 ? 's' : ''}`), sub }
   }
+  if (snap.status === 'degraded') {
+    return { tone: 'attn', icon: 'alert', title: t('部分数据更新失败', 'Some telemetry is stale'), sub: snap.error || sub }
+  }
   if (todo > 0) {
     return { tone: 'attn', icon: 'bell', title: t(`${todo} 件事待处理`, `${todo} thing${todo > 1 ? 's' : ''} need you`), sub }
   }

@@ -28,7 +28,7 @@ Core Capabilities:
                    runner bundles (`*Tests-Runner.app`, `*.xctrunner`), multi-account caches,
                    idle simulators created by `agent-test-device`, and LaunchServices
                    (`lsregister`) registrations of deleted bundles (`🚫`) and XCTest runners,
-                   with a reversible `manifest.json` receipt.
+                   with a `manifest.json` receipt for filesystem restoration and external actions.
   6. `triage`    : Read-only inventory & family grouping of grandfathered `work/*` folders plus
                    stranded `work/` data inside active worktrees.
   7. `restore`   : Atomically previews (`--dry-run`) or restores (`--apply`) any `gc` or
@@ -40,7 +40,7 @@ from __future__ import annotations
 import argparse
 import bisect
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
@@ -54,6 +54,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Iterator
 
@@ -240,6 +241,8 @@ def resolve_projects_root(explicit_root: str | None = None, home: Path | None = 
     h = home or Path.home()
     if explicit_root:
         p = Path(explicit_root).expanduser().resolve()
+        if not p.is_dir() and not (resolve_ai_root(p) and p.parent.is_dir() and not os.path.lexists(p)):
+            raise GovernorError(f"Projects root is unavailable: {p}")
         if (p / "AI/Projects").is_dir():
             return p / "AI/Projects"
         if (p / "Projects").is_dir() and p.name == "AI":
@@ -260,11 +263,12 @@ def resolve_projects_root(explicit_root: str | None = None, home: Path | None = 
     else:
         vol = cfg.get("AI_VOLUME_PATH") or cfg.get("INTERNAL_WORKSPACE_PATH") or str(h / "AI-Workspace")
     cand = Path(vol).expanduser() / "AI/Projects"
-    if cand.is_dir():
+    # A mounted workspace may not have any projects yet. Keep its empty collection as the
+    # target so home-cache housekeeping can still run without scanning another checkout.
+    if cand.is_dir() or (cand.parent.is_dir() and not os.path.lexists(cand)):
         return cand
-    fallback = h / "AI-Workspace/AI/Projects"
-    if fallback.is_dir():
-        return fallback
+    if cfg.get("AI_VOLUME_PATH") or cfg.get("INTERNAL_WORKSPACE_PATH") or storage_mode in ("internal", "external"):
+        raise GovernorError(f"Configured projects root is unavailable: {cand}")
     return Path.cwd()
 
 
@@ -272,6 +276,18 @@ def resolve_ai_root(projects_root: Path) -> Path | None:
     if projects_root.name == "Projects" and projects_root.parent.name == "AI":
         return projects_root.parent
     return None
+
+
+def top_level_projects(root: Path) -> list[Path]:
+    """Accept either the workspace collection or one project, including a linked Git worktree."""
+    if not root.is_dir():
+        return []
+    if resolve_ai_root(root) is None and (
+        (root / ".git").exists() or (root / "AGENTS.md").is_file()
+        or (root / "work").is_dir() or resolve_ai_root(root.parent) is not None
+    ):
+        return [root]
+    return sorted(p for p in root.iterdir() if not p.name.startswith(".") and not p.is_symlink() and p.is_dir())
 
 
 def discover_worktree_checkouts(ai_root: Path | None, max_depth: int = 4) -> list[Path]:
@@ -710,14 +726,14 @@ _VALID_LSOF_FIELD_TAGS = frozenset({"p", "f", "a", "t", "d", "i", "L", "u", "c",
 
 
 def _parse_lsof_fn_output(r: subprocess.CompletedProcess[str]) -> list[str] | None:
-    """Parse `lsof -n -P -Fn` output; return None on non-(0,1) exit, stderr output, or truncated/corrupt output."""
-    if r.returncode not in (0, 1):
+    """Parse `lsof -n -P -Fn` output; return None on failure, warnings or incomplete output."""
+    if r.returncode != 0:
         return None
     if (r.stderr or "").strip():
         return None
     out = r.stdout or ""
     if not out:
-        return [] if r.returncode == 1 else None
+        return None  # an unfiltered system-wide listing must contain the scanner itself
     if not out.endswith("\n"):
         return None
     names: list[str] = []
@@ -750,7 +766,7 @@ class OpenFileSnapshot:
         names: list[str] | None = None
         if lsof_bin:
             try:
-                r = subprocess.run([lsof_bin, "-n", "-P", "-w", "-Fn"], capture_output=True, text=True, timeout=30)
+                r = subprocess.run([lsof_bin, "-n", "-P", "-Fn"], capture_output=True, text=True, timeout=30)
                 names = _parse_lsof_fn_output(r)
             except Exception:
                 names = None
@@ -910,7 +926,7 @@ class GitTrackedIndex:
             if r.returncode != 0:
                 self._cache[key] = None
                 return None
-            files = {p.decode("utf-8", errors="ignore") for p in r.stdout.split(b"\0") if p}
+            files = {os.fsdecode(p) for p in r.stdout.split(b"\0") if p}
             self._cache[key] = files
             return files
         except Exception:
@@ -950,17 +966,18 @@ class GitTrackedIndex:
 def has_git_tracked_files(target: Path, fail_closed: bool = True) -> bool:
     parent = target if target.is_dir() else target.parent
     in_repo = any((c / ".git").exists() for c in (parent, *parent.parents))
+    if not in_repo:
+        return False
     try:
         r = subprocess.run(
-            [*_GIT_BASE_CMD, "-C", str(parent), "ls-files", "--", str(target)],
+            [*_GIT_BASE_CMD, "--literal-pathspecs", "-C", str(parent), "ls-files", "-z", "--", str(target)],
             capture_output=True,
-            text=True,
             timeout=4,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
         if r.returncode != 0:
-            return bool(fail_closed and in_repo)
-        return bool(r.stdout.strip())
+            return fail_closed
+        return bool(r.stdout)
     except Exception:
         return bool(fail_closed and in_repo)
 
@@ -1546,16 +1563,10 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
 
     # 4. Projects audit
     project_reports: list[dict[str, Any]] = []
-    if projects_root.is_dir():
-        candidates = sorted(
-            p for p in projects_root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+    for p in top_level_projects(projects_root):
+        project_reports.append(
+            audit_project_rules(p, max_lines=args.max_project_lines, max_bytes=args.max_project_bytes)
         )
-        if any((projects_root / z).is_dir() for z in FOUR_ZONES) and (projects_root / "AGENTS.md").is_file():
-            candidates = [projects_root]
-        for p in candidates:
-            project_reports.append(
-                audit_project_rules(p, max_lines=args.max_project_lines, max_bytes=args.max_project_bytes)
-            )
 
     # 5. Active Worktrees root-clutter audit (across depth 1..4)
     ai_root = resolve_ai_root(projects_root)
@@ -1702,7 +1713,7 @@ def ensure_build_spotlight_shields(home: Path, projects_root: Path, apply: bool)
             if not td.is_dir() or td.is_symlink():
                 continue
             marker = td / ".metadata_never_index"
-            if not marker.exists():
+            if not os.path.lexists(marker):
                 actions.append({"project": "_system", "action": "touch_spotlight_shield", "path": str(marker)})
                 if apply:
                     marker.write_text("", encoding="utf-8")
@@ -1725,18 +1736,13 @@ def run_adopt(args: argparse.Namespace) -> dict[str, Any]:
     tracked_index = GitTrackedIndex()
     actions: list[dict[str, Any]] = []
 
-    candidates: list[Path] = []
-    if projects_root.is_dir():
-        if any((projects_root / z).is_dir() for z in FOUR_ZONES) and (projects_root / "AGENTS.md").is_file():
-            candidates = [projects_root]
-        else:
-            candidates = sorted(
-                p for p in projects_root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
-            )
-
     today = datetime.now().strftime("%Y%m%d")
 
-    for proj in candidates:
+    for proj in top_level_projects(projects_root):
+        work_dir = proj / "work"
+        if work_dir.is_symlink() or any((work_dir / tier).is_symlink() for tier in WORK_TIERS):
+            actions.append({"project": proj.name, "action": "skip_symlinked_work_layout", "path": str(work_dir)})
+            continue
         # 1. 4 zones + 3 work tiers
         for z in FOUR_ZONES:
             zp = proj / z
@@ -1745,7 +1751,6 @@ def run_adopt(args: argparse.Namespace) -> dict[str, Any]:
                 if apply:
                     zp.mkdir(parents=True, exist_ok=True)
 
-        work_dir = proj / "work"
         for tier in WORK_TIERS:
             tp = work_dir / tier
             if not tp.exists():
@@ -1754,13 +1759,13 @@ def run_adopt(args: argparse.Namespace) -> dict[str, Any]:
                     tp.mkdir(parents=True, exist_ok=True)
 
         shield = work_dir / ".metadata_never_index"
-        if not shield.exists():
+        if not os.path.lexists(shield):
             actions.append({"project": proj.name, "action": "touch_spotlight_shield", "path": str(shield)})
             if apply and work_dir.is_dir():
                 shield.write_text("", encoding="utf-8")
 
         wreadme = work_dir / "README.md"
-        if not wreadme.exists():
+        if not os.path.lexists(wreadme):
             actions.append({"project": proj.name, "action": "write_work_contract", "path": str(wreadme)})
             if apply and work_dir.is_dir():
                 wreadme.write_text(WORK_README_CONTENT, encoding="utf-8")
@@ -1775,7 +1780,7 @@ def run_adopt(args: argparse.Namespace) -> dict[str, Any]:
         if (proj / "AGENTS.md").is_file():
             for ptr_name in ("CLAUDE.md",):
                 ptr = proj / ptr_name
-                if not ptr.exists():
+                if not os.path.lexists(ptr):
                     actions.append({"project": proj.name, "action": f"create_pointer_{ptr_name}", "path": str(ptr)})
                     if is_git_root(proj) and not is_git_tracked_or_ignored(proj, ptr_name):
                         ex = resolve_git_common_exclude(proj)
@@ -1795,7 +1800,7 @@ def run_adopt(args: argparse.Namespace) -> dict[str, Any]:
             for child in proj_children:
                 cname = child.name
                 if cname == ".DS_Store" and child.is_file() and not child.is_symlink():
-                    if not stager.can_stage_same_device(child):
+                    if tracked_index.has_tracked(child) or not stager.can_stage_same_device(child):
                         continue
                     sz = child.stat().st_size
                     actions.append({"project": proj.name, "action": "trash_ds_store", "path": str(child)})
@@ -1931,21 +1936,23 @@ def allocate_ephemeral_dir(zone: str, args: argparse.Namespace) -> Path:
     session_id = os.environ.get("ORCA_PANE_KEY") or os.environ.get("CLAUDE_SESSION_ID") or ""
 
     work_dir = proj / "work"
+    tier_dir = work_dir / sub
+    if work_dir.is_symlink() or tier_dir.is_symlink():
+        raise GovernorError(f"Refusing to allocate through a symlinked work tier: {tier_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
     shield = work_dir / ".metadata_never_index"
-    if not shield.exists():
+    if not os.path.lexists(shield):
         shield.write_text("", encoding="utf-8")
     if is_git_root(proj):
         ensure_git_info_exclude(proj, "/work/", apply=True)
 
-    tier_dir = work_dir / sub
     tier_dir.mkdir(parents=True, exist_ok=True)
 
     base_name = f"{day}-{agent}-{topic}"
     target: Path | None = None
 
     def _can_reuse_existing(cand_dir: Path) -> bool:
-        if args.unique:
+        if args.unique or cand_dir.is_symlink() or not cand_dir.is_dir():
             return False
         existing_lease = read_lease(cand_dir)
         if not existing_lease:
@@ -2398,6 +2405,7 @@ def scan_ephemeral_simulators(
     except Exception:
         return []
 
+    receipt_dir = (home or Path.home()) / ".orca/test-devices/simulators"
     reapable: list[dict[str, Any]] = []
     for runtime, devices in (data.get("devices") or {}).items():
         if not isinstance(devices, list):
@@ -2408,7 +2416,9 @@ def scan_ephemeral_simulators(
             state = str(dev.get("state") or "")
             if only_udid and udid != only_udid:
                 continue
-            if not udid or udid.upper() in protected_udids:
+            if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", udid):
+                continue
+            if udid.upper() in protected_udids:
                 continue
             if coordination and os.path.lexists(coordination / f"active-{udid.upper()}"):
                 continue
@@ -2418,6 +2428,19 @@ def scan_ephemeral_simulators(
             if not owner and not (broad_names and EPHEMERAL_SIM_RE.search(name)):
                 continue
             if owner and pid_alive(int(owner[1])):
+                continue
+            receipt_path = receipt_dir / f"{udid.upper()}.json"
+            recorded = False
+            if owner and not receipt_path.is_symlink():
+                try:
+                    record = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    recorded = isinstance(record, dict) and (
+                        record.get("schema") == "agent-test-device/simulator-v1"
+                        and record.get("name") == name and record.get("udid") == udid.upper()
+                    )
+                except (OSError, ValueError):
+                    pass
+            if not recorded and not broad_names:
                 continue
             if any(udid.lower() in c.lower() for c in proc_cmds):
                 continue
@@ -2429,8 +2452,12 @@ def scan_ephemeral_simulators(
                 continue
             if home is not None and not str(data_path.resolve()).startswith(str(home.resolve()).rstrip("/") + "/"):
                 continue
-            sz, mtime, _ = dir_stats(data_path)
-            idle_h = max(0.0, (now_ts - mtime) / 3600.0)
+            if data_path.is_symlink():
+                continue
+            inspection = inspect_tree(data_path)
+            if inspection.had_error or inspection.has_mount_or_xdev or inspection.has_nested_pin:
+                continue
+            idle_h = max(0.0, (now_ts - inspection.latest_activity) / 3600.0)
             if idle_h >= sim_ttl_h:
                 reapable.append(
                     {
@@ -2438,7 +2465,8 @@ def scan_ephemeral_simulators(
                         "name": name,
                         "runtime": runtime,
                         "data_path": str(data_path),
-                        "size_bytes": sz,
+                        "creation_receipt": str(receipt_path) if recorded else None,
+                        "size_bytes": inspection.total_bytes,
                         "idle_hours": round(idle_h, 1),
                     }
                 )
@@ -2447,9 +2475,10 @@ def scan_ephemeral_simulators(
 
 @contextmanager
 def reserve_simulator_for_gc(coordination: Path | None, udid: str) -> Iterator[bool]:
-    if not coordination or not coordination.is_dir():
-        yield True
+    if coordination is None or not coordination.parent.is_dir() or coordination.is_symlink():
+        yield False
         return
+    coordination.mkdir(exist_ok=True)
     lease = coordination / f"active-{udid.upper()}"
     try:
         lease.mkdir()
@@ -2472,25 +2501,7 @@ def collect_project_targets(projects_root: Path) -> list[Path]:
             seen.add(key)
             targets.append(cand)
 
-    if not projects_root.is_dir():
-        return targets
-    try:
-        top_Single = any((projects_root / z).is_dir() for z in FOUR_ZONES) and (projects_root / "AGENTS.md").is_file()
-    except OSError:
-        top_Single = False
-
-    top_projects: list[Path] = []
-    if top_Single:
-        top_projects.append(projects_root)
-    else:
-        try:
-            for p in sorted(projects_root.iterdir()):
-                if p.is_dir() and not p.is_symlink() and not p.name.startswith("."):
-                    top_projects.append(p)
-        except OSError:
-            pass
-
-    for p in top_projects:
+    for p in top_level_projects(projects_root):
         _add(p)
         # Also include nested standalone Git sub-repos (e.g. <Project>/outputs/<repo>, <Project>/<subrepo>) for GC
         for container in (p, p / "outputs"):
@@ -2691,7 +2702,7 @@ def scan_xcode_build_ephemerals(
     skip_bundle_suffixes = (".app", ".xcresult", ".dSYM", ".saved-application", ".app.saved", ".framework", ".xcframework", ".bundle", ".pkg", ".dmg")
 
     def _sweep_runners_under(build_dir: Path, stop_root: Path) -> None:
-        if not _safe_is_real_dir(build_dir):
+        if not _safe_is_real_dir(build_dir.parent) or not _safe_is_real_dir(build_dir):
             return
         for dp, dnames, fnames in os.walk(build_dir, topdown=True, followlinks=False, onerror=_on_walk_error):
             cur = Path(dp)
@@ -2761,9 +2772,11 @@ def scan_xcode_build_ephemerals(
     # 2. Custom DerivedData* & transient *UITests-Runner.app bundles inside AI/Data and work/{_scratch,_tests}
     scan_roots: list[Path] = []
     ai_root = resolve_ai_root(projects_root)
-    if ai_root and _safe_is_real_dir(ai_root / "Data"):
+    if not workspace_only and ai_root and _safe_is_real_dir(ai_root / "Data"):
         scan_roots.append(ai_root / "Data")
     for tgt in targets:
+        if not _safe_is_real_dir(tgt / "work"):
+            continue
         for sub_tier in ("work/_scratch", "work/_tests"):
             tp = tgt / sub_tier
             if _safe_is_real_dir(tp):
@@ -2949,7 +2962,7 @@ def unregister_launchservices_ghost_apps(paths: list[str]) -> tuple[list[str], l
 def verify_candidate_before_stage(
     cand: GCCandidate,
     now_ts: float,
-    tracked_index: GitTrackedIndex,
+    tracked_index: GitTrackedIndex | None,
     exiting_pids: frozenset[int] = frozenset(),
 ) -> tuple[str | None, TreeInspection | None]:
     """Re-verify pin, lease, git, inode identity, and subtree activity right before staging (closes scan->stage TOCTOU).
@@ -3011,7 +3024,8 @@ def verify_candidate_before_stage(
     if cand.scan_latest_activity is not None and ti.latest_activity > cand.scan_latest_activity + 1e-3:
         return "Gate01_ConcurrentActivitySinceScan", ti
 
-    if tracked_index.has_tracked(cand.path):
+    tracked = tracked_index.has_tracked(cand.path) if tracked_index is not None else has_git_tracked_files(cand.path)
+    if tracked:
         return "Gate03_GitTrackedGuard", ti
 
     return None, ti
@@ -3032,6 +3046,8 @@ def _gc_report(
         "mode": mode,
         "projects_root": str(projects_root),
         "total_candidates": 0,
+        "filesystem_items": 0,
+        "filesystem_bytes": 0,
         "reclaimable_bytes": 0,
         "reclaimable_human": "0 B",
         "categories": {},
@@ -3059,8 +3075,9 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
     mode = args.mode
     lock_errors: list[str] = []
 
-    with acquire_gc_lock(home, non_blocking=(mode == "session-end"), error_out=lock_errors) as locked:
-        if apply and not locked:
+    lock = acquire_gc_lock(home, non_blocking=(mode == "session-end"), error_out=lock_errors) if apply else nullcontext(True)
+    with lock as locked:
+        if not locked:
             lock_path = str(home / ".orca/locks/agent-governor-gc.lock")
             return _gc_report(
                 "aborted-lock-error" if lock_errors else "skipped-locked",
@@ -3139,7 +3156,13 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 if not args.skip_simulators:
                     cfg = load_orca_env(home)
-                    ai_root = resolve_ai_root(projects_root) or resolve_ai_root(resolve_projects_root(home=home))
+                    ai_root = resolve_ai_root(projects_root)
+                    if ai_root is None:
+                        try:
+                            ai_root = resolve_ai_root(resolve_projects_root(home=home))
+                        except GovernorError:
+                            # An explicit project can still be inspected without the shared lease directory.
+                            ai_root = None
                     coordination = ai_root / "Data/SimulatorCoordination" if ai_root else None
                     protected_udids = {
                         u.upper()
@@ -3166,7 +3189,14 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
 
         # Gate 01 Open-FD (`lsof`) + Gate 05 Same-Volume Atomic Trash
         raw_fs_cands = work_cands + xcode_cands + home_cands
-        busy_paths = find_lsof_busy_paths([c.path for c in raw_fs_cands])
+        busy_paths = find_lsof_busy_paths([c.path for c in raw_fs_cands] + [Path(s["data_path"]) for s in sim_cands])
+        idle_sims = []
+        for sim in sim_cands:
+            if Path(sim["data_path"]) in busy_paths:
+                skips.append({"path": sim["udid"], "gate": "Gate01_OpenFileDescriptor"})
+            else:
+                idle_sims.append(sim)
+        sim_cands = idle_sims
         pending: list[GCCandidate] = []
         for cand in raw_fs_cands:
             if cand.path in busy_paths:
@@ -3191,7 +3221,7 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                 if open_files.is_busy(cand.path):
                     skips.append({"path": str(cand.path), "gate": "Gate01_OpenFileDescriptor"})
                     continue
-            gate, inspection = verify_candidate_before_stage(cand, now_ts, tracked_index, exiting_pids)
+            gate, inspection = verify_candidate_before_stage(cand, now_ts, None if apply else tracked_index, exiting_pids)
             if gate == "AlreadyGone":
                 continue
             if gate is not None:
@@ -3217,28 +3247,23 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
             deleted_simulators = []
             for sim in sim_cands:
                 try:
-                    # Filesystem staging can take minutes. Recheck ownership, state and idle age.
-                    live, commands = snapshot_running_processes()
-                    current = (
-                        scan_ephemeral_simulators(
-                            now_ts,
-                            ttl["sim"],
-                            protected_udids,
-                            commands,
-                            home,
-                            coordination=coordination,
-                            only_udid=sim["udid"],
-                            broad_names=broad_sims,
-                        )
-                        if live
-                        else []
-                    )
-                    if not any(s["udid"] == sim["udid"] and s["name"] == sim["name"] for s in current):
-                        skips.append({"path": sim["udid"], "gate": "SimulatorIneligibleAtDelete"})
-                        continue
                     with reserve_simulator_for_gc(coordination, sim["udid"]) as reserved:
                         if not reserved:
                             skips.append({"path": sim["udid"], "gate": "SimulatorLeasedAtDelete"})
+                            continue
+                        # Check state and ownership after claiming the lease; this scan owns the reservation.
+                        live, commands = snapshot_running_processes()
+                        current = scan_ephemeral_simulators(
+                            now_ts, ttl["sim"], protected_udids, commands, home,
+                            only_udid=sim["udid"], broad_names=broad_sims,
+                        ) if live else []
+                        confirmed = next((s for s in current if s["udid"] == sim["udid"] and s["name"] == sim["name"]), None)
+                        if confirmed is None:
+                            skips.append({"path": sim["udid"], "gate": "SimulatorIneligibleAtDelete"})
+                            continue
+                        sim = confirmed
+                        if find_lsof_busy_paths([Path(sim["data_path"])]):
+                            skips.append({"path": sim["udid"], "gate": "Gate01_OpenFileDescriptor"})
                             continue
                         r = subprocess.run(
                             ["/usr/bin/xcrun", "simctl", "delete", sim["udid"]],
@@ -3254,6 +3279,8 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                             reason=f"idle Shutdown ephemeral simulator ({sim['idle_hours']}h >= {ttl['sim']:.0f}h)",
                             metadata=sim,
                         )
+                        if sim.get("creation_receipt"):
+                            Path(sim["creation_receipt"]).unlink(missing_ok=True)
                     else:
                         errors.append({"path": sim["udid"], "error": (r.stderr or r.stdout).strip()})
                 except Exception as exc:
@@ -3298,6 +3325,8 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
             projects_root,
             errors,
             total_candidates=len(all_fs_cands) + len(sim_cands) + len(ls_ghosts),
+            filesystem_items=len(all_fs_cands),
+            filesystem_bytes=fs_bytes,
             reclaimable_bytes=fs_bytes + sim_bytes,
             reclaimable_human=format_bytes(fs_bytes + sim_bytes),
             categories=dict(by_cat),
@@ -3349,15 +3378,7 @@ def run_triage(args: argparse.Namespace) -> dict[str, Any]:
     grand_legacy_bytes = 0
     grand_legacy_count = 0
 
-    candidates = (
-        sorted(p for p in projects_root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
-        if projects_root.is_dir()
-        else []
-    )
-    if any((projects_root / z).is_dir() for z in FOUR_ZONES) and (projects_root / "work").is_dir():
-        candidates = [projects_root]
-
-    for proj in candidates:
+    for proj in top_level_projects(projects_root):
         work_dir = proj / "work"
         if not work_dir.is_dir() or work_dir.is_symlink():
             continue
@@ -3687,8 +3708,11 @@ def run_restore(args: argparse.Namespace) -> dict[str, Any]:
             continue
         sp = Path(staged)
         op = Path(orig)
-        if not (sp.exists() or sp.is_symlink()):
-            skipped.append({"target": orig, "reason": "staged item missing"})
+        if not os.path.lexists(sp):
+            reason = "staged item and destination both missing"
+            if os.path.lexists(op):
+                reason = "staged item missing; destination exists"
+            skipped.append({"target": orig, "reason": reason})
             continue
         identity = sp.lstat()
         if (item.get("src_ino", identity.st_ino) != identity.st_ino
@@ -3711,33 +3735,29 @@ def run_restore(args: argparse.Namespace) -> dict[str, Any]:
                 if ti.has_mount_or_xdev or ti.had_error:
                     skipped.append({"target": orig, "reason": "cross-device restore blocked (mountpoint or unreadable)"})
                     continue
-                tmp_op = op.parent / f".agent-governor-restore-{os.getpid()}-{len(restored)}"
                 try:
-                    if sp.is_symlink():
-                        os.symlink(os.readlink(sp), tmp_op)
-                    elif sp.is_dir():
-                        shutil.copytree(sp, tmp_op, symlinks=True)
-                    else:
-                        shutil.copy2(sp, tmp_op, follow_symlinks=False)
-                    os.rename(str(tmp_op), str(op))
+                    with tempfile.TemporaryDirectory(prefix=".agent-governor-restore-", dir=op.parent) as tmp_dir:
+                        tmp_op = Path(tmp_dir) / "item"
+                        if sp.is_symlink():
+                            os.symlink(os.readlink(sp), tmp_op)
+                        elif sp.is_dir():
+                            shutil.copytree(sp, tmp_op, symlinks=True)
+                        else:
+                            shutil.copy2(sp, tmp_op, follow_symlinks=False)
+                        os.rename(str(tmp_op), str(op))
                     if sp.is_dir() and not sp.is_symlink():
                         shutil.rmtree(sp)
                     else:
                         sp.unlink()
                 except OSError as cexc:
-                    try:
-                        if tmp_op.is_symlink() or tmp_op.is_file():
-                            tmp_op.unlink()
-                        elif tmp_op.is_dir():
-                            shutil.rmtree(tmp_op, ignore_errors=True)
-                    except OSError:
-                        pass
-                    skipped.append({"target": orig, "reason": f"cross-device restore failed cleanly: {cexc}"})
+                    skipped.append({"target": orig, "reason": f"cross-device restore failed: {cexc}"})
                     continue
         restored.append(orig)
 
     if not dry_run and restored:
-        if not any(it.get("staged_path") and os.path.lexists(it["staged_path"]) for it in data["items"]):
+        if all(not it.get("staged_path") or (
+            not os.path.lexists(it["staged_path"]) and os.path.lexists(it["original_path"])
+        ) for it in data["items"]):
             data["restored_at"] = datetime.now(timezone.utc).isoformat()
         data["restored_count"] = int(data.get("restored_count", 0)) + len(restored)
         _atomic_write_json(mpath, data)
@@ -3812,7 +3832,7 @@ def print_gc_human(rep: dict[str, Any]) -> None:
             print(f"  {cat:<28} : {stats['count']:>5} items | {format_bytes(stats['bytes']):>10}")
     if rep["manifest"]:
         print("-" * 78)
-        print(f"Reversible Trash Manifest : {rep['manifest']}")
+        print(f"Cleanup Manifest          : {rep['manifest']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3864,7 +3884,7 @@ def build_parser() -> argparse.ArgumentParser:
         ps.add_argument("--unique", action="store_true", help="Force unique HHMMSS-pid suffix even for same session")
 
     # gc (None defaults allow `--mode deep` to tighten TTLs unless explicitly overridden on CLI)
-    pg = sub.add_parser("gc", help="Run 5-gate TTL garbage collection into ~/.Trash with reversible manifest")
+    pg = sub.add_parser("gc", help="Preview expired files, idle simulators and LaunchServices registrations")
     pg.add_argument("--root", default=None, help="Projects root or single project path")
     pg.add_argument("--home", default=None, help="Override HOME directory")
     pg.add_argument("--mode", choices=("daily", "session-end", "deep"), default="daily")
@@ -3903,13 +3923,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--broad-simulator-names",
         action="store_true",
         help="Also delete idle Shutdown simulators whose names merely look ephemeral (agent-tmp*, ephemeral-*, "
-        "temp-sim, ...); default: only simulators created by agent-test-device (agent-tmp-job-<pid>-<id>)",
+        "temp-sim, ...); default: require a matching agent-test-device creation receipt",
     )
     pg.add_argument("--skip-xcode", action="store_true", help="Skip Xcode DerivedData & XCTest runner bundle sweep")
     pg.add_argument("--skip-launchservices", action="store_true", help="Skip macOS LaunchServices ghost app unregistration")
     pg.add_argument("--trash-dir", default=None, help="Custom Trash staging root")
     pg.add_argument("--dry-run", action="store_true", help="Preview candidates without mutating disk (overrides --apply)")
-    pg.add_argument("--apply", action="store_true", help="Move expired candidates to Trash (default is dry-run)")
+    pg.add_argument("--apply", action="store_true", help="Move expired files to Trash, delete eligible simulators and unregister ghost apps (default: dry-run)")
     pg.add_argument("--json", action="store_true", help="Output JSON report")
 
     # triage

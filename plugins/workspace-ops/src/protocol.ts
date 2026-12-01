@@ -71,6 +71,8 @@ export type GcCategoryStat = {
 export type GcReportSummary = {
   mode: string
   execution: string
+  filesystemItems: number
+  filesystemBytes: number
   totalCandidates: number
   reclaimableBytes: number
   reclaimableHuman: string
@@ -116,6 +118,8 @@ export type TrashBatch = {
   manifestPath: string
   createdAt: number
   mode: string
+  /** Files in the manifest still eligible for a restore attempt. */
+  restorableItems?: number
   inTrash: boolean
   restoredAt: number | null
   totalItems: number
@@ -507,7 +511,7 @@ declare module 'orca' {
       input: { workspaceId: string; terminalId?: string | null }
       output: { focused: boolean; via: 'terminal' | 'workspace' | 'none' }
     }
-    'ops.batchItems': { input: { id: string }; output: { items: TrashItem[] } }
+    'ops.batchItems': { input: { id: string; offset?: number }; output: { items: TrashItem[]; nextOffset: number | null } }
     'ops.markRepliesSeen': { input: { ids?: string[] }; output: OpsSnapshot }
     'ops.muteAlert': { input: { fingerprint: string; muted: boolean; title?: string }; output: OpsSnapshot }
     'ops.runOrcaCleanup': { input: { apply: boolean }; output: OpsSnapshot }

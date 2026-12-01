@@ -136,6 +136,8 @@ describe('storage ranker & security path allowlists', () => {
       gcDryRun: {
         mode: 'daily',
         execution: 'dry-run',
+        filesystemItems: 1,
+        filesystemBytes: 500 * 1024 ** 2,
         totalCandidates: 1,
         reclaimableBytes: 500 * 1024 ** 2,
         reclaimableHuman: '500 MiB',

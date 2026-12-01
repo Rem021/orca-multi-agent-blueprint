@@ -65,7 +65,7 @@ function TrashTab(ctx) {
   if (batches.length === 0) {
     return Empty({ key: 'empty', icon: 'trash', title: t('还没有清理批次', 'No cleanup batches yet'), hint: t('每次清理都会把文件移入废纸篓并留下收据，可以在这里撤销。', 'Each cleanup moves files to the Trash with a receipt you can undo here.') })
   }
-  const undoable = batches.filter((b) => b.inTrash && !b.restoredAt)
+  const undoable = batches.filter((b) => b.inTrash && !b.restoredAt && (b.restorableItems ?? b.totalItems) > 0)
   const undoBytes = undoable.reduce((s, b) => s + b.totalBytes, 0)
   return [
     Section({
@@ -89,6 +89,8 @@ function BatchRow(ctx, b) {
   const largest = b.largestItem
   const status = b.restoredAt
     ? Badge({ tone: 'info', text: t('已还原', 'Restored') })
+    : b.inTrash && (b.restorableItems ?? b.totalItems) === 0
+      ? Badge({ text: t('仅记录', 'Receipt only') })
     : b.inTrash
       ? Badge({ tone: 'ok', text: t('可撤销', 'Undoable') })
       : Badge({ text: t('已清空', 'Emptied') })
@@ -127,10 +129,12 @@ function BatchRow(ctx, b) {
               h('span', { class: 'num subrow-size' }, formatBytes(it.sizeBytes))
             )
           ),
-          b.itemsTruncated && !loaded && open ? h('div', { class: 'subrow muted' }, Spinner(), t(`正在加载全部 ${b.totalItems} 项…`, `Loading all ${b.totalItems} items…`)) : null,
-          loaded && loaded.length > 0 && b.totalItems > loaded.length ? h('div', { class: 'subrow muted' }, t(`仅显示最大的 ${loaded.length} 项`, `Largest ${loaded.length} shown`)) : null
+          b.itemsTruncated && !loaded && open ? h('div', { class: 'subrow muted' }, Spinner(), t(`正在读取清理明细…`, `Loading batch details…`)) : null,
+          ctx.ui.batchNextOffset[b.id] != null
+            ? Button({ kind: 'ghost', size: 'sm', label: t(`继续加载（${items.length}/${b.totalItems}）`, `Load more (${items.length}/${b.totalItems})`), onClick: () => ctx.a.loadBatchItems(b.id) })
+            : loaded && loaded.length > 0 && b.totalItems > loaded.length ? h('div', { class: 'subrow muted' }, t(`仅显示最大的 ${loaded.length} 项`, `Largest ${loaded.length} shown`)) : null
         ),
-        b.inTrash && !b.restoredAt
+        b.inTrash && !b.restoredAt && (b.restorableItems ?? b.totalItems) > 0
           ? h(
               'div',
               { class: 'inline-actions' },
@@ -138,7 +142,7 @@ function BatchRow(ctx, b) {
                 id: `restore:${b.id}`,
                 armedId: ctx.ui.armed,
                 label: t('撤销这批', 'Undo this batch'),
-                confirmLabel: t(`确认放回 ${b.totalItems} 项`, `Restore ${b.totalItems} items`),
+                confirmLabel: t(`确认放回 ${b.restorableItems ?? b.totalItems} 项`, `Restore ${b.restorableItems ?? b.totalItems} items`),
                 icon: 'undo',
                 size: 'sm',
                 busy: isBusy(snap, 'restore'),
