@@ -25,6 +25,7 @@ import type {
   StalledWorker,
   StorageOffender,
   TrashBatch,
+  TrashItem,
   TrendDay
 } from './protocol.ts'
 
@@ -997,12 +998,21 @@ export function findStalledWorkers(
     })
 }
 
-/** Panel pushes carry only each batch's largest items; the full list is fetched on demand. */
+/**
+ * Panel pushes carry only each batch's largest items, without the long Trash staging paths the
+ * panel never shows; `ops.batchItems` returns the full records on demand.
+ */
 export function compactTrashBatches(batches: TrashBatch[], maxItems = 6): TrashBatch[] {
+  const lean = (it: TrashItem): TrashItem => ({ ...it, stagedPath: '', reason: it.reason.slice(0, 80) })
   return batches.map((b) => {
-    if (b.items.length <= maxItems) return b
-    const items = [...b.items].sort((x, y) => y.sizeBytes - x.sizeBytes).slice(0, maxItems)
-    return { ...b, items, itemsTruncated: true }
+    const truncated = b.items.length > maxItems
+    const items = (truncated ? [...b.items].sort((x, y) => y.sizeBytes - x.sizeBytes).slice(0, maxItems) : b.items).map(lean)
+    return {
+      ...b,
+      items,
+      largestItem: b.largestItem ? lean(b.largestItem) : null,
+      ...(truncated ? { itemsTruncated: true } : {})
+    }
   })
 }
 
