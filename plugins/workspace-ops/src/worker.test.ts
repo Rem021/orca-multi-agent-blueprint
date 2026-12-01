@@ -346,7 +346,7 @@ describe('Workspace Ops Radar worker', () => {
       const afterGc = (await worker.request('ops.runGc', { mode: 'daily', apply: false })) as OpsSnapshot
       assert.equal(gcCalls.length, 1)
       assert.equal(gcCalls[0].apply, false)
-      assert.ok(afterGc.lastActionNotice?.message.includes('预览完成'))
+      assert.ok(afterGc.lastActionNotice?.message.includes('预览'))
 
       // Toggle .keep marker
       await worker.request('ops.toggleKeep', {

@@ -34,7 +34,8 @@ const BASE_SETTINGS: OpsSettings = {
   waitingAlertMinutes: 15,
   gcSpikeGiB: 5,
   gcIntervalHours: 4,
-  autoRefreshSeconds: 60
+  autoRefreshSeconds: 60,
+  quietHours: { enabled: false, start: 1380, end: 480 }
 }
 
 describe('formatting & parsing helpers', () => {
@@ -289,6 +290,7 @@ describe('alert engine, Bot brief & status bar', () => {
           agentType: 'claude',
           lastMessage: null,
           waitingMinutes: 30,
+          terminalId: null,
           memoryBytes: null,
           cpuPct: null
         }
@@ -382,12 +384,12 @@ describe('alert engine, Bot brief & status bar', () => {
             error: null
           }
         },
-        live: { bots: [], totalWorkspaceCount: 0, workspaces: [], memory: null, testDevices: { ephemeralSimulators: [], runningQemu: [], activeLeases: [] } }
+        live: { bots: [], totalWorkspaceCount: 0, workspaces: [], memory: null, testDevices: { ephemeralSimulators: [], runningQemu: [], activeLeases: [] }, orchestration: { checkedAt: null, active: 0, reclaimable: 0, stalled: [], error: null } }
       },
       customNote: '顺便看下是不是 Phayen 构建占的'
     })
 
-    assert.ok(brief.subject.includes('紧急告警'))
+    assert.ok(brief.subject.includes('主人提问'))
     assert.ok(brief.body.includes('Phayen'))
     assert.ok(brief.body.includes('backup-hot'))
 
@@ -409,6 +411,7 @@ describe('alert engine, Bot brief & status bar', () => {
           trashBatches: 0
         },
         disk: null,
+        diskTrend: { points: [], ratePctPerDay: null, daysToWarn: null, sampleHours: 0 },
         cleanup: {
           governor: {
             lastRunAt: now - HOUR_MS,
@@ -437,7 +440,7 @@ describe('alert engine, Bot brief & status bar', () => {
           strandedTotalBytes: 0,
           categoryBreakdown: []
         },
-        live: { bots: [], totalWorkspaceCount: 0, workspaces: [], memory: null, testDevices: { ephemeralSimulators: [], runningQemu: [], activeLeases: [] } },
+        live: { bots: [], totalWorkspaceCount: 0, workspaces: [], memory: null, testDevices: { ephemeralSimulators: [], runningQemu: [], activeLeases: [] }, orchestration: { checkedAt: null, active: 0, reclaimable: 0, stalled: [], error: null } },
         health: {
           jobs: [],
           doctor: { checkedAt: null, ok: null, attention: [], advice: [], error: null },
@@ -459,6 +462,8 @@ describe('alert engine, Bot brief & status bar', () => {
           }
         },
         alerts,
+        mutedAlerts: [],
+        replies: [],
         botDispatchHistory: [],
         archiveHistory: [],
         busyActions: [],

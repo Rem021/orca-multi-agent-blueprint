@@ -11,42 +11,58 @@ import {
   type HealthTelemetry,
   type HeavyStorageTelemetry,
   type OpsCollector,
+  type OrchestrationTelemetry,
   type ResolvedEnv
 } from './collectors.ts'
 import {
+  appendDiskSample,
   buildBotEscalationBrief,
   buildStatusBarState,
   buildStorageOffenders,
+  compactTrashBatches,
+  computeDiskTrend,
   computeNextGcAt,
   DEFAULT_HYGIENE_CONFIG,
+  DEFAULT_QUIET_HOURS,
   evaluateAlerts,
+  extractBotReply,
+  findStalledWorkers,
   formatBytes,
   formatDurationCompact,
   HOUR_MS,
+  isQuietTime,
   MIN_MS,
   normalizeHygieneConfig,
+  normalizeQuietHours,
   pickFallbackBotChat,
+  replyMarker,
   selectBotChat,
-  type BotChatSelection
+  type BotChatSelection,
+  type DiskSample
 } from './core.ts'
 import type {
   ActionNotice,
   ArchiveRecord,
   BotAlertMode,
   BotDispatchRecord,
+  BotReply,
   GcMode,
   HygieneConfig,
   LiveWorkspace,
   LiveWorkspaceState,
   MemoryDiagnostics,
+  MutedAlert,
   OpsAlert,
   OpsSettings,
   OpsSnapshot,
+  OrchestrationSummary,
+  QuietHours,
   RefreshScope,
   TrashBatch
 } from './protocol.ts'
 
 const STATE_KEY = 'ops-radar-state-v1'
+const DISK_HISTORY_KEY = 'ops-radar-disk-v1'
 const ALERT_COOLDOWN_MS = 6 * HOUR_MS
 const GC_PREVIEW_REFRESH_MS = 5 * MIN_MS
 const HEAVY_STORAGE_REFRESH_MS = 30 * MIN_MS
@@ -56,7 +72,13 @@ const EVENT_PUBLISH_DEBOUNCE_MS = 400
 const DISPATCH_HISTORY_LIMIT = 20
 const ARCHIVE_HISTORY_LIMIT = 15
 const ARCHIVED_BATCH_LIMIT = 12
-const PANEL_WORKSPACES_LIMIT = 60
+const PANEL_WORKSPACES_LIMIT = 40
+const PANEL_OFFENDERS_LIMIT = 40
+const REPLY_LIMIT = 12
+const REPLY_EXPIRE_MS = 12 * HOUR_MS
+const REPLY_POLL_MS = 45_000
+const REPLY_TEXT_LIMIT = 6_000
+const MUTED_LIMIT = 100
 
 type PersistedState = {
   version: 1
@@ -68,12 +90,16 @@ type PersistedState = {
   botDispatchHistory: BotDispatchRecord[]
   archivedBatches: TrashBatch[]
   archiveHistory: ArchiveRecord[]
+  muted: Record<string, { at: number; title: string }>
+  replies: BotReply[]
+  quietHours: QuietHours
 }
 
 type LiveAgentOverride = {
   state: LiveWorkspaceState
   stateStartedAt: number
   receivedAt: number
+  terminalId: string | null
 }
 
 const DEFAULT_SETTINGS: OpsSettings = {
@@ -85,7 +111,12 @@ const DEFAULT_SETTINGS: OpsSettings = {
   waitingAlertMinutes: 15,
   gcSpikeGiB: 5,
   gcIntervalHours: 4,
-  autoRefreshSeconds: 60
+  autoRefreshSeconds: 60,
+  quietHours: { ...DEFAULT_QUIET_HOURS }
+}
+
+function newId(now: number): string {
+  return `${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`
 }
 
 let stopCurrent: (() => void) | null = null
@@ -108,12 +139,21 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     let heavyStorageData: HeavyStorageTelemetry | null = null
     let healthData: HealthTelemetry | null = null
     let memoryData: MemoryDiagnostics | null = null
+    let orchestrationData: OrchestrationTelemetry | null = null
 
     let gcPreviewUpdatedAt: number | null = null
     let heavyStorageUpdatedAt: number | null = null
     let healthUpdatedAt: number | null = null
     let memoryUpdatedAt: number | null = null
+    let orchestrationUpdatedAt: number | null = null
     let lastManualGcAt: number | null = null
+    let diskSamples: DiskSample[] = []
+    let diskSamplesLoaded = false
+    const replyCheckedAt = new Map<string, number>()
+    // Slow scans (du/triage ~20s, doctor/audit ~1s) run outside the action queue so a button
+    // press never waits behind them; each keeps a single in-flight promise.
+    const backgroundRuns = new Map<string, Promise<OpsSnapshot>>()
+    let alertQueue: Promise<void> = Promise.resolve()
     let hostWorkspaces: {
       id: string
       kind: 'worktree' | 'folder'
@@ -143,7 +183,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       botChatId: 'auto',
       botDispatchHistory: [],
       archivedBatches: [],
-      archiveHistory: []
+      archiveHistory: [],
+      muted: {},
+      replies: [],
+      quietHours: { ...DEFAULT_QUIET_HOURS }
     }
     let persistedLoaded = false
 
@@ -176,7 +219,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
               : [],
             archiveHistory: Array.isArray(raw.archiveHistory)
               ? raw.archiveHistory.slice(0, ARCHIVE_HISTORY_LIMIT)
-              : []
+              : [],
+            muted: raw.muted && typeof raw.muted === 'object' ? raw.muted : {},
+            replies: Array.isArray(raw.replies) ? raw.replies.slice(0, REPLY_LIMIT) : [],
+            quietHours: normalizeQuietHours(raw.quietHours)
           }
         }
       } catch {
@@ -184,6 +230,45 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       }
       persistedLoaded = true
       return persisted
+    }
+
+    async function loadDiskSamples(): Promise<void> {
+      if (diskSamplesLoaded) return
+      diskSamplesLoaded = true
+      try {
+        const raw = (await orca.storage.get(DISK_HISTORY_KEY)) as unknown
+        if (Array.isArray(raw)) {
+          diskSamples = raw.filter(
+            (s): s is DiskSample =>
+              Boolean(s) && typeof s === 'object' && Number.isFinite((s as DiskSample).t) && Number.isFinite((s as DiskSample).freePct)
+          )
+        }
+      } catch {
+        diskSamples = []
+      }
+    }
+
+    /** One disk sample per 15 minutes, persisted so the trend survives worker restarts. */
+    async function recordDiskSample(): Promise<void> {
+      const disk = fastData?.disk
+      if (!disk) return
+      await loadDiskSamples()
+      const before = diskSamples.length
+      const lastT = diskSamples[before - 1]?.t ?? 0
+      diskSamples = appendDiskSample(diskSamples, {
+        t: Date.now(),
+        freePct: disk.freePct,
+        availBytes: disk.availBytes,
+        totalBytes: disk.totalBytes
+      })
+      const appended = diskSamples.length !== before || (diskSamples[diskSamples.length - 1]?.t ?? 0) - lastT > 15 * MIN_MS
+      if (appended) {
+        try {
+          await orca.storage.set(DISK_HISTORY_KEY, diskSamples as unknown as JsonValue)
+        } catch {
+          // Non-fatal: the trend just restarts after a worker restart.
+        }
+      }
     }
 
     function mergeTrashBatches(liveBatches: TrashBatch[]): TrashBatch[] {
@@ -242,10 +327,15 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           waitingAlertMinutes: Math.round(num(raw.waitingAlertMinutes, DEFAULT_SETTINGS.waitingAlertMinutes, 1, 240)),
           gcSpikeGiB: num(raw.gcSpikeGiB, DEFAULT_SETTINGS.gcSpikeGiB, 1, 100),
           gcIntervalHours: num(raw.gcIntervalHours, DEFAULT_SETTINGS.gcIntervalHours, 0.5, 48),
-          autoRefreshSeconds: Math.round(num(raw.autoRefreshSeconds, DEFAULT_SETTINGS.autoRefreshSeconds, 15, 600))
+          autoRefreshSeconds: Math.round(num(raw.autoRefreshSeconds, DEFAULT_SETTINGS.autoRefreshSeconds, 15, 600)),
+          quietHours: normalizeQuietHours(persisted.quietHours)
         }
       } catch {
-        currentSettings = { ...DEFAULT_SETTINGS, botChatId: persisted.botChatId || DEFAULT_SETTINGS.botChatId }
+        currentSettings = {
+          ...DEFAULT_SETTINGS,
+          botChatId: persisted.botChatId || DEFAULT_SETTINGS.botChatId,
+          quietHours: normalizeQuietHours(persisted.quietHours)
+        }
       }
       return currentSettings
     }
@@ -360,7 +450,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           lastMessage: ps?.lastMessage ?? null,
           waitingMinutes,
           memoryBytes: mem?.memoryBytes ?? null,
-          cpuPct: mem?.cpuPct ?? null
+          cpuPct: mem?.cpuPct ?? null,
+          terminalId: ov?.terminalId ?? null
         })
       }
 
@@ -401,7 +492,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
               ? Math.max(0, Math.floor((nowMs - stateStartedAt) / MIN_MS))
               : null,
           memoryBytes: mem?.memoryBytes ?? null,
-          cpuPct: mem?.cpuPct ?? null
+          cpuPct: mem?.cpuPct ?? null,
+          terminalId: ov?.terminalId ?? null
         })
       }
 
@@ -468,9 +560,27 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       for (const [fp, at] of Object.entries(persisted.dismissed)) {
         if (nowMs - at < 24 * HOUR_MS) dismissedSet.add(fp)
       }
+      const mutedSet = new Set(Object.keys(persisted.muted))
 
       const ephemeralSimulators = gcPreviewData?.gcDryRun?.ephemeralSimulators ?? []
       const runningQemu = fastData?.runningQemu ?? []
+
+      const wsById = new Map(hostWorkspaces.map((w) => [w.id, w]))
+      const stalledWorkers = orchestrationData
+        ? findStalledWorkers(orchestrationData.rows, (raw) => {
+            const [, rawPath = ''] = raw.split('::')
+            const id = aliasToId.get(raw) ?? (rawPath ? pathToId.get(rawPath) : undefined) ?? null
+            const ws = id ? wsById.get(id) : undefined
+            return { id, name: ws?.name ?? rawPath.split('/').pop() ?? raw, path: ws?.path ?? rawPath }
+          })
+        : []
+      const orchestration: OrchestrationSummary = {
+        checkedAt: orchestrationUpdatedAt,
+        active: orchestrationData?.active ?? 0,
+        reclaimable: orchestrationData?.reclaimable ?? 0,
+        stalled: stalledWorkers,
+        error: orchestrationData?.error ?? null
+      }
 
       const recentBatches = mergeTrashBatches(fastData?.trashBatches ?? [])
       const alerts = evaluateAlerts({
@@ -488,8 +598,13 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         settings: currentSettings,
         nowMs,
         dismissedFingerprints: dismissedSet,
-        escalatedMap: persisted.escalated
+        escalatedMap: persisted.escalated,
+        mutedFingerprints: mutedSet,
+        stalledWorkers
       })
+      const mutedAlerts: MutedAlert[] = Object.entries(persisted.muted)
+        .map(([fingerprint, m]) => ({ fingerprint, title: m.title, at: m.at }))
+        .sort((a, b) => b.at - a.at)
 
       const activeAlerts = alerts.filter((a) => !a.dismissed)
       const waitThreshold = currentSettings.waitingAlertMinutes
@@ -515,6 +630,16 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           }
         : null
 
+      // Panel pushes stay well under Orca's 256 KiB post limit: idle workspaces lose their last
+      // message, long reasons are cut, and the list keeps every busy workspace plus recent idle ones.
+      const busyStates = new Set<LiveWorkspaceState>(['waiting', 'blocked', 'working'])
+      const panelWorkspaces = allWorkspaces.slice(0, PANEL_WORKSPACES_LIMIT).map((w) =>
+        busyStates.has(w.state) ? w : { ...w, lastMessage: null }
+      )
+      const panelOffenders = storage.topOffenders
+        .slice(0, PANEL_OFFENDERS_LIMIT)
+        .map((o) => (o.reason.length > 140 ? { ...o, reason: `${o.reason.slice(0, 139)}…` } : o))
+
       return {
         generatedAt: nowMs,
         status: !fastData ? (lastError ? 'error' : 'loading') : lastError ? 'degraded' : 'ready',
@@ -536,6 +661,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           trashBatches: recentBatches.filter((b) => b.inTrash && !b.restoredAt).length
         },
         disk: fastData?.disk ?? null,
+        diskTrend: computeDiskTrend(diskSamples, currentSettings.diskWarnFreePercent, nowMs),
         cleanup: {
           governor: {
             lastRunAt,
@@ -548,7 +674,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
             dryRunAt: gcPreviewUpdatedAt,
             historyRuns: fastData?.hygieneHistory.runs ?? [],
             trendDays: fastData?.hygieneHistory.trendDays ?? [],
-            recentBatches,
+            recentBatches: compactTrashBatches(recentBatches),
             totalReclaimed24hBytes: fastData?.hygieneHistory.totalReclaimed24hBytes ?? 0,
             totalReclaimed7dBytes: fastData?.hygieneHistory.totalReclaimed7dBytes ?? 0,
             totalReclaimed24hItems: fastData?.hygieneHistory.totalReclaimed24hItems ?? 0
@@ -563,18 +689,20 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         },
         storage: {
           scannedAt: heavyStorageUpdatedAt,
-          ...storage
+          ...storage,
+          topOffenders: panelOffenders
         },
         live: {
           bots: fastData?.bots ?? [],
           totalWorkspaceCount: allWorkspaces.length,
-          workspaces: allWorkspaces.slice(0, PANEL_WORKSPACES_LIMIT),
+          workspaces: panelWorkspaces,
           memory: resolvedMemory,
           testDevices: {
             ephemeralSimulators,
             runningQemu,
             activeLeases: fastData?.activeLeases ?? []
-          }
+          },
+          orchestration
         },
         health: {
           jobs: fastData?.jobs ?? [],
@@ -582,6 +710,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           audit
         },
         alerts,
+        mutedAlerts,
+        replies: persisted.replies,
         botDispatchHistory: persisted.botDispatchHistory,
         archiveHistory: persisted.archiveHistory,
         busyActions: [...busySet],
@@ -616,6 +746,127 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       })
     }
 
+    /** Log a dispatch and, for a successful handoff, start waiting for the Bot's answer. */
+    function recordDispatch(params: {
+      id: string
+      at: number
+      botName: string
+      mode: 'handoff' | 'status'
+      auto: boolean
+      subject: string
+      alertCount: number
+      route: BotChatSelection
+      res: { ok: boolean; error: string | null; chatId?: string | null }
+    }): void {
+      const chatId = params.res.chatId || params.route.chatId || null
+      const record: BotDispatchRecord = {
+        id: params.id,
+        at: params.at,
+        botName: params.botName,
+        chatId,
+        chatTitle: params.route.chatTitle,
+        fallbackFromHome: params.route.fellBackFromHome,
+        mode: params.mode,
+        auto: params.auto,
+        subject: params.subject,
+        alertCount: params.alertCount,
+        ok: params.res.ok,
+        error: params.res.error
+      }
+      persisted.botDispatchHistory = [record, ...persisted.botDispatchHistory].slice(0, DISPATCH_HISTORY_LIMIT)
+      if (params.res.ok && params.mode === 'handoff') {
+        const reply: BotReply = {
+          id: params.id,
+          sentAt: params.at,
+          repliedAt: null,
+          botName: params.botName,
+          chatId,
+          chatTitle: params.route.chatTitle,
+          subject: params.subject,
+          alertCount: params.alertCount,
+          auto: params.auto,
+          status: 'pending',
+          text: '',
+          seen: false
+        }
+        persisted.replies = [reply, ...persisted.replies].slice(0, REPLY_LIMIT)
+      }
+    }
+
+    /**
+     * Read the Bot's answers back into the panel. A chat only gets read when it shows activity
+     * after the handoff, at most every 45s per reply, and a reply counts once the turn is done.
+     */
+    async function trackReplies(): Promise<void> {
+      if (!currentEnv || typeof collector.readConversation !== 'function') return
+      const now = Date.now()
+      let dirty = false
+      const freshlyReady: BotReply[] = []
+      for (const reply of persisted.replies) {
+        if (reply.status !== 'pending') continue
+        if (now - reply.sentAt > REPLY_EXPIRE_MS) {
+          reply.status = 'expired'
+          dirty = true
+          continue
+        }
+        const bot = (fastData?.bots ?? []).find((b) => b.name === reply.botName)
+        if (!reply.chatId && bot) {
+          const subject = reply.subject.slice(0, 180).trim()
+          const created = bot.chats.find(
+            (c) => !c.home && c.title.trim() === subject && (c.lastActivityAt ?? 0) >= reply.sentAt - 5_000
+          )
+          if (created) {
+            reply.chatId = created.id
+            reply.chatTitle = created.displayTitle || created.title
+            dirty = true
+          }
+        }
+        if (!reply.chatId) continue
+        const chat = bot?.chats.find((c) => c.id === reply.chatId)
+        if (chat && (chat.lastActivityAt ?? 0) < reply.sentAt) continue
+        if (now - (replyCheckedAt.get(reply.id) ?? 0) < REPLY_POLL_MS) continue
+        replyCheckedAt.set(reply.id, now)
+
+        const conv = await collector.readConversation(currentEnv, reply.chatId).catch(() => null)
+        if (!conv) continue
+        let state = conv.state
+        if (!state) {
+          for (const row of fastData?.worktreePs ?? []) {
+            const st = row.sessionStates?.find((s) => s.orcaSessionId === reply.chatId)
+            if (st?.activityStatus === 'done' || st?.outcome === 'success') state = 'done'
+          }
+        }
+        const found = extractBotReply(conv.entries, replyMarker(reply.id), state)
+        if (found.status === 'ready') {
+          reply.status = 'ready'
+          reply.text = found.text.length > REPLY_TEXT_LIMIT ? `${found.text.slice(0, REPLY_TEXT_LIMIT)}…` : found.text
+          reply.repliedAt = now
+          reply.seen = false
+          freshlyReady.push(reply)
+          dirty = true
+        }
+      }
+      if (freshlyReady.length > 0) {
+        const first = freshlyReady[0]
+        lastNotice = {
+          tone: 'info',
+          message: `${first.botName} 已回复「${first.subject.replace(/^\[Ops Radar\]\s*/, '')}」，在面板里查看`,
+          at: now
+        }
+        if (
+          currentSettings.desktopNotifications &&
+          !isQuietTime(currentSettings.quietHours, new Date(now)) &&
+          orca.host.has('notifications.show')
+        ) {
+          const preview = first.text.replace(/[#*`>_-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140)
+          await orca.host
+            .call('notifications.show', { title: `${first.botName} 回复了 Ops Radar`, body: preview })
+            .catch(() => undefined)
+        }
+      }
+      if (dirty) await savePersisted()
+    }
+
     async function dispatchBotMessage(params: {
       botName: string
       subject: string
@@ -623,7 +874,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       mode: 'handoff' | 'status'
       explicitChatId?: string
       newChat?: boolean
-    }): Promise<{ res: { ok: boolean; error: string | null }; route: BotChatSelection }> {
+    }): Promise<{ res: { ok: boolean; error: string | null; chatId?: string | null }; route: BotChatSelection }> {
       if (!currentEnv) throw { code: 'unavailable' }
       const now = Date.now()
       const bot = (fastData?.bots ?? []).find((b) => b.name === params.botName) ?? null
@@ -693,10 +944,20 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       return { res, route }
     }
 
-    async function processAlerts(snap: OpsSnapshot): Promise<void> {
+    /** Alerts from the fast lane and the background lane are handled one batch at a time. */
+    function processAlerts(snap: OpsSnapshot): Promise<void> {
+      const run = alertQueue.then(() => processAlertsNow(snap))
+      alertQueue = run.catch(() => undefined)
+      return run
+    }
+
+    async function processAlertsNow(snap: OpsSnapshot): Promise<void> {
       const now = Date.now()
       const active = snap.alerts.filter((a) => !a.dismissed)
       let stateDirty = false
+      // Quiet hours hold notifications and auto-handoffs back without marking them sent, so
+      // whatever is still wrong when the window ends goes out then.
+      if (isQuietTime(currentSettings.quietHours, new Date(now))) return
 
       // 1. Desktop notifications (grouped, deduplicated per 6h)
       if (currentSettings.desktopNotifications && orca.host.has('notifications.show')) {
@@ -732,27 +993,25 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           return now - (persisted.escalated[a.fingerprint] ?? 0) >= ALERT_COOLDOWN_MS
         })
         if (eligible.length > 0) {
-          const brief = buildBotEscalationBrief({ alerts: eligible, snapshot: snap })
+          const dispatchId = newId(now)
+          const brief = buildBotEscalationBrief({ alerts: eligible, snapshot: snap, dispatchId })
           const { res, route } = await dispatchBotMessage({
             botName: currentSettings.botName,
             subject: brief.subject,
             body: brief.body,
             mode: 'handoff'
           })
-          const record: BotDispatchRecord = {
-            id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          recordDispatch({
+            id: dispatchId,
             at: now,
             botName: currentSettings.botName,
-            chatTitle: route.chatTitle,
-            fallbackFromHome: route.fellBackFromHome,
             mode: 'handoff',
             auto: true,
             subject: brief.subject,
             alertCount: eligible.length,
-            ok: res.ok,
-            error: res.error
-          }
-          persisted.botDispatchHistory = [record, ...persisted.botDispatchHistory].slice(0, DISPATCH_HISTORY_LIMIT)
+            route,
+            res
+          })
           if (res.ok) {
             for (const a of eligible) persisted.escalated[a.fingerprint] = now
             lastNotice = {
@@ -787,7 +1046,9 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       }
     }
 
+    /** Fast, gc and memory scopes; runs inside the action queue (each takes a second or two). */
     async function refreshScope(scope: RefreshScope, checkAlerts = false, silentBusy = false): Promise<OpsSnapshot> {
+      if (scope === 'storage' || scope === 'health') return runBackground(scope, checkAlerts, silentBusy)
       await loadPersisted()
       await readSettings()
       const tag = `refresh:${scope}`
@@ -806,47 +1067,35 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           currentEnv = fast.env
           lastError = null
           await archiveSeenBatches(fast.trashBatches)
+          await recordDiskSample()
+          await trackReplies()
         }
 
         if (currentEnv) {
+          const env = currentEnv
           const tasks: Promise<void>[] = []
           if (scope === 'gc' || scope === 'all') {
             tasks.push(
-              collector.collectGcAndPreview(currentEnv).then((gp) => {
+              collector.collectGcAndPreview(env).then((gp) => {
                 gcPreviewData = gp
                 gcPreviewUpdatedAt = Date.now()
               })
             )
-          }
-          if (scope === 'storage') {
-            tasks.push(
-              collector.collectHeavyStorage(currentEnv).then((hs) => {
-                heavyStorageData = hs
-                heavyStorageUpdatedAt = Date.now()
-              })
-            )
-          } else if (
-            scope === 'all' &&
-            (heavyStorageUpdatedAt === null || Date.now() - heavyStorageUpdatedAt >= HEAVY_STORAGE_REFRESH_MS)
-          ) {
-            tasks.push(
-              collector.collectHeavyStorage(currentEnv).then((hs) => {
-                heavyStorageData = hs
-                heavyStorageUpdatedAt = Date.now()
-              })
-            )
-          }
-          if (scope === 'health' || scope === 'all') {
-            tasks.push(
-              collector.collectHealth(currentEnv).then((hl) => {
-                healthData = hl
-                healthUpdatedAt = Date.now()
-              })
-            )
+            if (typeof collector.collectOrchestration === 'function') {
+              tasks.push(
+                collector
+                  .collectOrchestration(env)
+                  .then((orch) => {
+                    orchestrationData = orch
+                    orchestrationUpdatedAt = Date.now()
+                  })
+                  .catch(() => undefined)
+              )
+            }
           }
           if (scope === 'memory' || scope === 'all') {
             tasks.push(
-              collector.collectMemory(currentEnv).then((mem) => {
+              collector.collectMemory(env).then((mem) => {
                 if (mem) {
                   memoryData = mem
                   memoryUpdatedAt = Date.now()
@@ -862,7 +1111,55 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       } finally {
         busySet.delete(tag)
       }
+      if (scope === 'all' && !stopped) {
+        void runBackground('health', checkAlerts, silentBusy)
+        if (heavyStorageUpdatedAt === null || Date.now() - heavyStorageUpdatedAt >= HEAVY_STORAGE_REFRESH_MS) {
+          void runBackground('storage', checkAlerts, silentBusy)
+        }
+      }
       return publish(checkAlerts)
+    }
+
+    /** Slow scans: one in flight per scope, never holding up the action queue. */
+    function runBackground(scope: 'storage' | 'health', checkAlerts: boolean, silentBusy: boolean): Promise<OpsSnapshot> {
+      const existing = backgroundRuns.get(scope)
+      if (existing) return existing
+      const run = (async () => {
+        const tag = `refresh:${scope}`
+        await loadPersisted()
+        if (!currentEnv) {
+          // Started before the first fast refresh finished: resolve the environment directly
+          // rather than queueing behind the action lane.
+          const fast = await collector.collectFast(currentSettings.gcIntervalHours).catch(() => null)
+          if (fast && !currentEnv) {
+            fastData = fast
+            currentEnv = fast.env
+          }
+        }
+        if (!currentEnv) return publish(false)
+        const env = currentEnv
+        if (!silentBusy) {
+          busySet.add(tag)
+          await publish(false, true)
+        }
+        try {
+          if (scope === 'storage') {
+            heavyStorageData = await collector.collectHeavyStorage(env)
+            heavyStorageUpdatedAt = Date.now()
+          } else {
+            healthData = await collector.collectHealth(env)
+            healthUpdatedAt = Date.now()
+          }
+        } catch (err) {
+          orca.log(`refresh(${scope}) failed: ${err instanceof Error ? err.message : String(err)}`)
+        } finally {
+          busySet.delete(tag)
+        }
+        return publish(checkAlerts)
+      })()
+      backgroundRuns.set(scope, run)
+      void run.finally(() => backgroundRuns.delete(scope)).catch(() => undefined)
+      return run
     }
 
     function scheduleNextPoll(): void {
@@ -871,15 +1168,20 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       const delayMs = currentSettings.autoRefreshSeconds * 1000
       pollTimer = setTimeout(() => {
         void serial(async () => {
-          const now = Date.now()
-          const needGc = gcPreviewUpdatedAt === null || now - gcPreviewUpdatedAt >= GC_PREVIEW_REFRESH_MS
-          const needHeavy = heavyStorageUpdatedAt === null || now - heavyStorageUpdatedAt >= HEAVY_STORAGE_REFRESH_MS
-          const needHealth = healthUpdatedAt === null || now - healthUpdatedAt >= HEALTH_REFRESH_MS
+          const needGc = gcPreviewUpdatedAt === null || Date.now() - gcPreviewUpdatedAt >= GC_PREVIEW_REFRESH_MS
           await refreshScope('fast', true, true)
           if (needGc) await refreshScope('gc', true, true)
-          if (needHeavy) await refreshScope('storage', true, true)
-          if (needHealth) await refreshScope('health', true, true)
-        }).finally(() => scheduleNextPoll())
+        }).finally(() => {
+          if (stopped) return
+          const now = Date.now()
+          if (heavyStorageUpdatedAt === null || now - heavyStorageUpdatedAt >= HEAVY_STORAGE_REFRESH_MS) {
+            void runBackground('storage', true, true)
+          }
+          if (healthUpdatedAt === null || now - healthUpdatedAt >= HEALTH_REFRESH_MS) {
+            void runBackground('health', true, true)
+          }
+          scheduleNextPoll()
+        })
       }, delayMs)
       ;(pollTimer as unknown as { unref?: () => void })?.unref?.()
     }
@@ -897,12 +1199,19 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           gcDryRun: report
         }
         gcPreviewUpdatedAt = Date.now()
+        const modeLabel = mode === 'session-end' ? '收尾清理' : mode === 'deep' ? '深度清理' : '清理'
         lastNotice = {
           tone: report.errors.length ? 'warning' : 'success',
           message: apply
-            ? `${mode} 清理完成：回收 ${report.totalCandidates} 项 (${report.reclaimableHuman})，移入废纸篓可随时撤销`
-            : `${mode} 预览完成：发现 ${report.totalCandidates} 项可回收 (${report.reclaimableHuman})，${report.protectedSkipsCount} 项受保护`,
-          at: Date.now()
+            ? report.totalCandidates > 0
+              ? `${modeLabel}完成：${report.totalCandidates} 项 · ${report.reclaimableHuman} 已移入废纸篓`
+              : `${modeLabel}完成：没有到期的项目`
+            : `预览：${report.totalCandidates} 项可回收 (${report.reclaimableHuman})，${report.protectedSkipsCount} 项受保护`,
+          at: Date.now(),
+          undo:
+            apply && report.manifestPath && report.totalCandidates > 0
+              ? { kind: 'restore', manifestPath: report.manifestPath }
+              : null
         }
         if (apply) {
           lastManualGcAt = Date.now()
@@ -1038,10 +1347,12 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           ? snap.alerts.filter((a) => input.alertIds!.includes(a.id))
           : snap.alerts.filter((a) => !a.dismissed)
 
+      const dispatchId = newId(Date.now())
       const brief = buildBotEscalationBrief({
         alerts: selectedAlerts,
         snapshot: snap,
-        customNote: input.customNote
+        customNote: input.customNote,
+        dispatchId
       })
 
       busySet.add('bot-send')
@@ -1056,20 +1367,17 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           newChat: Boolean(input.newChat)
         })
         const now = Date.now()
-        const record: BotDispatchRecord = {
-          id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        recordDispatch({
+          id: dispatchId,
           at: now,
           botName,
-          chatTitle: route.chatTitle,
-          fallbackFromHome: route.fellBackFromHome,
           mode,
           auto: false,
           subject: brief.subject,
           alertCount: selectedAlerts.length,
-          ok: res.ok,
-          error: res.error
-        }
-        persisted.botDispatchHistory = [record, ...persisted.botDispatchHistory].slice(0, DISPATCH_HISTORY_LIMIT)
+          route,
+          res
+        })
         if (res.ok) {
           for (const a of selectedAlerts) persisted.escalated[a.fingerprint] = now
           lastNotice = {
@@ -1103,15 +1411,16 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       return latestSnapshot
     })
 
-    orca.panels.handle('ops.refresh', (input) =>
-      serial(async () => {
-        const scope: RefreshScope = input?.scope ?? 'all'
+    orca.panels.handle('ops.refresh', (input) => {
+      const scope: RefreshScope = input?.scope ?? 'all'
+      if (scope === 'storage' || scope === 'health') return runBackground(scope, true, false)
+      return serial(async () => {
         if (scope === 'memory' && memoryUpdatedAt && Date.now() - memoryUpdatedAt < MEMORY_CACHE_MS && memoryData) {
           return latestSnapshot
         }
         return refreshScope(scope, scope === 'all' || scope === 'fast')
       })
-    )
+    })
 
     orca.panels.handle('ops.runGc', (input) =>
       serial(() => handleRunGc(input.mode, Boolean(input.apply)))
@@ -1138,6 +1447,73 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         return { opened: false }
       }
     })
+
+    // Jump straight to the pane that needs the user; fall back to showing the workspace.
+    orca.panels.handle('ops.focusWorkspace', async ({ workspaceId, terminalId }) => {
+      const termId = terminalId || liveOverrides.get(workspaceId)?.terminalId || null
+      if (termId && orca.host.has('terminal.focus')) {
+        try {
+          const res = await orca.host.call('terminal.focus', { terminalId: termId })
+          if (res.focused) return { focused: true, via: 'terminal' as const }
+        } catch {
+          // The pane may be gone (agent restarted); showing the workspace still helps.
+        }
+      }
+      if (workspaceId && orca.host.has('workspace.open')) {
+        try {
+          await orca.host.call('workspace.open', { workspaceId })
+          return { focused: true, via: 'workspace' as const }
+        } catch {
+          return { focused: false, via: 'none' as const }
+        }
+      }
+      return { focused: false, via: 'none' as const }
+    })
+
+    orca.panels.handle('ops.batchItems', async ({ id }) => {
+      const live = (fastData?.trashBatches ?? []).find((b) => b.id === id)
+      const saved = persisted.archivedBatches.find((b) => b.id === id)
+      return { items: (live ?? saved)?.items ?? [] }
+    })
+
+    orca.panels.handle('ops.markRepliesSeen', (input) =>
+      serial(async () => {
+        await loadPersisted()
+        const ids = Array.isArray(input?.ids) && input.ids.length > 0 ? new Set(input.ids) : null
+        let changed = false
+        for (const r of persisted.replies) {
+          if (r.status === 'ready' && !r.seen && (!ids || ids.has(r.id))) {
+            r.seen = true
+            changed = true
+          }
+        }
+        if (changed) await savePersisted()
+        return publish(false)
+      })
+    )
+
+    orca.panels.handle('ops.muteAlert', (input) =>
+      serial(async () => {
+        await loadPersisted()
+        const fp = String(input?.fingerprint ?? '')
+        if (fp) {
+          if (input.muted) {
+            persisted.muted[fp] = { at: Date.now(), title: String(input.title ?? fp).slice(0, 120) }
+            const keys = Object.entries(persisted.muted).sort((a, b) => b[1].at - a[1].at)
+            if (keys.length > MUTED_LIMIT) persisted.muted = Object.fromEntries(keys.slice(0, MUTED_LIMIT))
+          } else {
+            delete persisted.muted[fp]
+          }
+          await savePersisted()
+          lastNotice = {
+            tone: 'info',
+            message: input.muted ? '已静音这项提醒，状态变化后会重新出现' : '已恢复这项提醒',
+            at: Date.now()
+          }
+        }
+        return publish(false, true)
+      })
+    )
 
     orca.panels.handle('ops.runOrcaCleanup', (input) =>
       serial(() => handleRunOrcaCleanup(Boolean(input.apply)))
@@ -1182,17 +1558,17 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
             persistedChanged = true
             continue
           }
+          if (k === 'quietHours') {
+            persisted.quietHours = normalizeQuietHours(v)
+            persistedChanged = true
+            continue
+          }
           if (!allowedHost.has(k)) continue
           await orca.settings.set(k, v)
         }
         if (persistedChanged) await savePersisted()
         await readSettings()
         scheduleNextPoll()
-        lastNotice = {
-          tone: 'success',
-          message: '监测与通知设置已保存并生效',
-          at: Date.now()
-        }
         return publish(false, true)
       })
     )
@@ -1286,7 +1662,13 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         if (!wsId) return
         const mapped = mapHostState(ev.mainAgent?.state ?? ev.state)
         const startedAt = ev.mainAgent?.stateStartedAt ?? ev.receivedAt ?? Date.now()
-        liveOverrides.set(wsId, { state: mapped, stateStartedAt: startedAt, receivedAt: Date.now() })
+        const prev = liveOverrides.get(wsId)
+        liveOverrides.set(wsId, {
+          state: mapped,
+          stateStartedAt: startedAt,
+          receivedAt: Date.now(),
+          terminalId: ev.terminalId ?? prev?.terminalId ?? null
+        })
         latestSnapshot = buildSnapshot()
         scheduleEventPublish()
       }),
@@ -1315,11 +1697,15 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       for (const s of subscriptions) s.dispose()
     }
 
-    // Boot: fast telemetry (~300ms) -> silent background warmup for gc, health, and heavy triage/du.
+    // Boot: fast telemetry (~300ms) -> gc preview, then health and the heavy du/triage scan in the
+    // background lane so the first button press is answered right away.
     void serial(() => refreshScope('fast', true, true))
       .then(() => (!stopped ? serial(() => refreshScope('gc', true, true)) : undefined))
-      .then(() => (!stopped ? serial(() => refreshScope('health', true, true)) : undefined))
-      .then(() => (!stopped ? serial(() => refreshScope('storage', true, true)) : undefined))
+      .then(() => {
+        if (stopped) return
+        void runBackground('health', true, true)
+        void runBackground('storage', true, true)
+      })
       .finally(() => scheduleNextPoll())
   }
 }
