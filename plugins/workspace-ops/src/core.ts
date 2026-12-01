@@ -486,8 +486,10 @@ export function evaluateAlerts(params: {
   stalledWorkers?: StalledWorker[]
 }): OpsAlert[] {
   const alerts: OpsAlert[] = []
+  const seen = new Set<string>()
   const push = (a: Omit<OpsAlert, 'id' | 'dismissed' | 'escalatedAt'>) => {
-    if (params.mutedFingerprints?.has(a.fingerprint)) return
+    if (params.mutedFingerprints?.has(a.fingerprint) || seen.has(a.fingerprint)) return
+    seen.add(a.fingerprint)
     alerts.push({
       ...a,
       id: a.fingerprint,
@@ -802,10 +804,23 @@ export type ConversationEntry = { kind?: string | null; role?: string | null; te
 
 const PLUGIN_SENDER_TAG = 'WORKSPACE-OPS-RADAR'
 
+/** Messages Orca injects into a chat (mail headers, resume prompts) rather than a person typing. */
+function isInjectedUserMessage(text: string): boolean {
+  const t = text.trimStart()
+  return /^[─━—-]{2,}\s*From:/i.test(t) || /^From:/i.test(t) || /^Continue where you left off/i.test(t)
+}
+
+/** True when one of the user messages carries this handoff's marker. */
+export function conversationHasMarker(entries: ConversationEntry[], marker: string): boolean {
+  return entries.some((e) => e.kind === 'message' && e.role === 'user' && String(e.text ?? '').includes(marker))
+}
+
 /**
  * Find the Bot's final answer to one handoff in its conversation (`orca agent read` entries).
- * The answer is the last assistant message after the user message carrying our marker; it only
- * counts as ready once the chat's latest turn is `done`, so a half-written reply is never shown.
+ * The answer is the last assistant message after the user message carrying our marker, up to the
+ * next thing a person typed in that chat (a later question gets its own answer). It counts as
+ * ready once the chat's turn is done, or once a person has moved on to something else.
+ * A Bot that answered only through tools (no text) is reported ready with empty text.
  */
 export function extractBotReply(
   entries: ConversationEntry[],
@@ -832,15 +847,30 @@ export function extractBotReply(
   if (anchor < 0) return { status: 'missing', text: '' }
 
   let reply = ''
+  let activity = false
+  let movedOn = false
   for (let i = anchor + 1; i < entries.length; i += 1) {
     const e = entries[i]
+    if (isUser(e)) {
+      // A person asking something else ends this handoff's answer, once there is one.
+      if (reply && !isInjectedUserMessage(String(e.text ?? ''))) {
+        movedOn = true
+        break
+      }
+      continue
+    }
     if (e.kind === 'message' && e.role === 'assistant') {
+      activity = true
       const text = cleanBotReplyText(String(e.text ?? ''))
       if (text) reply = text
+    } else if (e.kind) {
+      activity = true
     }
   }
-  if (state !== 'done' || !reply) return { status: 'pending', text: reply }
-  return { status: 'ready', text: reply }
+  if (movedOn) return { status: 'ready', text: reply }
+  if (state !== 'done') return { status: 'pending', text: reply }
+  if (reply) return { status: 'ready', text: reply }
+  return activity ? { status: 'ready', text: '' } : { status: 'pending', text: '' }
 }
 
 export function cleanBotReplyText(raw: string): string {

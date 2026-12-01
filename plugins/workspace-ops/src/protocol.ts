@@ -406,7 +406,7 @@ export type OrchestrationSummary = {
   error: string | null
 }
 
-export type MutedAlert = { fingerprint: string; title: string; at: number }
+export type MutedAlert = { fingerprint: string; title: string; at: number; missingSince?: number | null }
 
 export type ActionNotice = {
   tone: 'success' | 'warning' | 'danger' | 'info'

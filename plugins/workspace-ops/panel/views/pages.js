@@ -85,7 +85,7 @@ function BatchRow(ctx, b) {
   const id = `b:${b.id}`
   const open = Boolean(ctx.ui.expanded[id])
   const loaded = ctx.ui.batchItems[b.id]
-  const items = loaded ?? b.items
+  const items = loaded && loaded.length ? loaded : b.items
   const largest = b.largestItem
   const status = b.restoredAt
     ? Badge({ tone: 'info', text: t('已还原', 'Restored') })
@@ -127,8 +127,8 @@ function BatchRow(ctx, b) {
               h('span', { class: 'num subrow-size' }, formatBytes(it.sizeBytes))
             )
           ),
-          b.itemsTruncated && !loaded ? h('div', { class: 'subrow muted' }, Spinner(), t(`正在加载全部 ${b.totalItems} 项…`, `Loading all ${b.totalItems} items…`)) : null,
-          loaded && b.totalItems > loaded.length ? h('div', { class: 'subrow muted' }, t(`仅显示最大的 ${loaded.length} 项`, `Largest ${loaded.length} shown`)) : null
+          b.itemsTruncated && !loaded && open ? h('div', { class: 'subrow muted' }, Spinner(), t(`正在加载全部 ${b.totalItems} 项…`, `Loading all ${b.totalItems} items…`)) : null,
+          loaded && loaded.length > 0 && b.totalItems > loaded.length ? h('div', { class: 'subrow muted' }, t(`仅显示最大的 ${loaded.length} 项`, `Largest ${loaded.length} shown`)) : null
         ),
         b.inTrash && !b.restoredAt
           ? h(
@@ -649,10 +649,13 @@ function ReplyItem(ctx, r) {
       : undefined,
     children:
       r.status === 'ready'
-        ? Collapse({ open, children: h('div', { class: 'row-detail reply-body' }, markdown(r.text, { onLink: ctx.a.openUrl })) })
+        ? Collapse({ open, children: h('div', { class: 'row-detail reply-body' }, r.text ? markdown(r.text, { onLink: ctx.a.openUrl }) : h('p', { class: 'hint' }, NO_TEXT_REPLY())) })
         : null
   })
 }
+
+export const NO_TEXT_REPLY = () =>
+  t('它已经处理完这条，但没有在聊天里写文字结论（可能直接用工具处理了），打开聊天看看。', 'It finished but left no written answer (it may have acted through tools); open the chat to see.')
 
 /* ───────────────────────── System ───────────────────────── */
 

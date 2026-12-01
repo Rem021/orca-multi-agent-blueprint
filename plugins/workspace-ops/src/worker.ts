@@ -22,6 +22,7 @@ import {
   compactTrashBatches,
   computeDiskTrend,
   computeNextGcAt,
+  conversationHasMarker,
   DEFAULT_HYGIENE_CONFIG,
   DEFAULT_QUIET_HOURS,
   evaluateAlerts,
@@ -79,6 +80,8 @@ const REPLY_EXPIRE_MS = 12 * HOUR_MS
 const REPLY_POLL_MS = 45_000
 const REPLY_TEXT_LIMIT = 6_000
 const MUTED_LIMIT = 100
+const MUTE_RESOLVED_MS = 45 * MIN_MS
+const REPLY_READS_PER_PASS = 4
 const HEARTBEAT_MS = 2 * MIN_MS
 
 type PersistedState = {
@@ -91,7 +94,8 @@ type PersistedState = {
   botDispatchHistory: BotDispatchRecord[]
   archivedBatches: TrashBatch[]
   archiveHistory: ArchiveRecord[]
-  muted: Record<string, { at: number; title: string }>
+  /** Muted until the problem goes away: `missingSince` marks when the alert stopped firing. */
+  muted: Record<string, { at: number; title: string; missingSince?: number | null }>
   replies: BotReply[]
   quietHours: QuietHours
 }
@@ -152,6 +156,12 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
     let diskSamples: DiskSample[] = []
     let diskSamplesLoaded = false
     const replyCheckedAt = new Map<string, number>()
+    let replyTracking: Promise<void> | null = null
+    let diskSamplesFailed = false
+    let rawAlertFingerprints: Set<string> | null = null
+    // `.keep` toggles made while a storage scan was already running; the scan's older view of the
+    // marker files must not undo them.
+    const keepOverrides = new Map<string, { pinned: boolean; at: number }>()
     // Slow scans (du/triage ~20s, doctor/audit ~1s) run outside the action queue so a button
     // press never waits behind them; each keeps a single in-flight promise.
     const backgroundRuns = new Map<string, Promise<OpsSnapshot>>()
@@ -236,17 +246,21 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
 
     async function loadDiskSamples(): Promise<void> {
       if (diskSamplesLoaded) return
-      diskSamplesLoaded = true
       try {
         const raw = (await orca.storage.get(DISK_HISTORY_KEY)) as unknown
-        if (Array.isArray(raw)) {
-          diskSamples = raw.filter(
-            (s): s is DiskSample =>
-              Boolean(s) && typeof s === 'object' && Number.isFinite((s as DiskSample).t) && Number.isFinite((s as DiskSample).freePct)
-          )
-        }
+        const saved = Array.isArray(raw)
+          ? raw.filter(
+              (s): s is DiskSample =>
+                Boolean(s) && typeof s === 'object' && Number.isFinite((s as DiskSample).t) && Number.isFinite((s as DiskSample).freePct)
+            )
+          : []
+        // Merge with anything sampled while the store was unreadable.
+        diskSamples = [...saved, ...diskSamples.filter((x) => !saved.some((y) => y.t === x.t))].sort((a, b) => a.t - b.t)
+        diskSamplesLoaded = true
+        diskSamplesFailed = false
       } catch {
-        diskSamples = []
+        // Keep sampling in memory but never overwrite the stored history with a partial one.
+        diskSamplesFailed = true
       }
     }
 
@@ -264,7 +278,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         totalBytes: disk.totalBytes
       })
       const changed = diskSamples.length !== prevLength || (diskSamples[diskSamples.length - 1]?.t ?? 0) !== prevLast
-      if (changed) {
+      if (changed && diskSamplesLoaded && !diskSamplesFailed) {
         try {
           await orca.storage.set(DISK_HISTORY_KEY, diskSamples as unknown as JsonValue)
         } catch {
@@ -584,8 +598,13 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         error: orchestrationData?.error ?? null
       }
 
+      for (const o of storage.topOffenders) {
+        const ov = keepOverrides.get(o.path)
+        if (ov) o.pinned = ov.pinned
+      }
+
       const recentBatches = mergeTrashBatches(fastData?.trashBatches ?? [])
-      const alerts = evaluateAlerts({
+      const rawAlerts = evaluateAlerts({
         disk: fastData?.disk ?? null,
         jobs: fastData?.jobs ?? [],
         doctor,
@@ -601,9 +620,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         nowMs,
         dismissedFingerprints: dismissedSet,
         escalatedMap: persisted.escalated,
-        mutedFingerprints: mutedSet,
         stalledWorkers
       })
+      rawAlertFingerprints = new Set(rawAlerts.map((a) => a.fingerprint))
+      const alerts = rawAlerts.filter((a) => !mutedSet.has(a.fingerprint))
       const mutedAlerts: MutedAlert[] = Object.entries(persisted.muted)
         .map(([fingerprint, m]) => ({ fingerprint, title: m.title, at: m.at }))
         .sort((a, b) => b.at - a.at)
@@ -724,8 +744,37 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       }
     }
 
+    /**
+     * "Mute until it changes": once a muted alert has stopped firing for 45 minutes (longer than
+     * the slowest data source refreshes), the mute is dropped so the next occurrence alerts again.
+     */
+    function sweepResolvedMutes(): boolean {
+      if (!rawAlertFingerprints || !fastData || healthUpdatedAt === null) return false
+      const now = Date.now()
+      let changed = false
+      for (const [fp, m] of Object.entries(persisted.muted)) {
+        if (rawAlertFingerprints.has(fp)) {
+          if (m.missingSince) {
+            m.missingSince = null
+            changed = true
+          }
+        } else if (!m.missingSince) {
+          m.missingSince = now
+          changed = true
+        } else if (now - m.missingSince >= MUTE_RESOLVED_MS) {
+          delete persisted.muted[fp]
+          changed = true
+        }
+      }
+      return changed
+    }
+
     async function publish(checkAutoAlerts = false, forcePost = false): Promise<OpsSnapshot> {
       latestSnapshot = buildSnapshot()
+      if (sweepResolvedMutes()) {
+        await savePersisted()
+        latestSnapshot = buildSnapshot()
+      }
       if (checkAutoAlerts && !stopped) {
         await processAlerts(latestSnapshot)
         latestSnapshot = buildSnapshot()
@@ -804,10 +853,27 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
      * Read the Bot's answers back into the panel. A chat only gets read when it shows activity
      * after the handoff, at most every 45s per reply, and a reply counts once the turn is done.
      */
-    async function trackReplies(): Promise<void> {
-      if (!currentEnv || typeof collector.readConversation !== 'function') return
+    /** Runs reply tracking beside the action queue; one pass at a time. */
+    function scheduleReplyTracking(): void {
+      if (replyTracking || stopped) return
+      if (!persisted.replies.some((r) => r.status === 'pending')) return
+      replyTracking = trackReplies()
+        .then(async (changed) => {
+          if (changed && !stopped) await publish(false)
+        })
+        .catch((err) => orca.log(`reply tracking failed: ${err instanceof Error ? err.message : String(err)}`))
+        .finally(() => {
+          replyTracking = null
+        })
+    }
+
+    async function trackReplies(): Promise<boolean> {
+      if (!currentEnv || typeof collector.readConversation !== 'function') return false
+      const env = currentEnv
+      const read = collector.readConversation.bind(collector)
       const now = Date.now()
       let dirty = false
+      let reads = 0
       const freshlyReady: BotReply[] = []
       for (const reply of persisted.replies) {
         if (reply.status !== 'pending') continue
@@ -817,24 +883,34 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           continue
         }
         const bot = (fastData?.bots ?? []).find((b) => b.name === reply.botName)
+        if (now - (replyCheckedAt.get(reply.id) ?? 0) < REPLY_POLL_MS) continue
         if (!reply.chatId && bot) {
-          const subject = reply.subject.slice(0, 180).trim()
-          const created = bot.chats.find(
-            (c) => !c.home && c.title.trim() === subject && (c.lastActivityAt ?? 0) >= reply.sentAt - 5_000
-          )
-          if (created) {
-            reply.chatId = created.id
-            reply.chatTitle = created.displayTitle || created.title
-            dirty = true
+          // A `--chat new` handoff: Orca titles the new chat from the message header, so find it
+          // by reading the chats that appeared after the send and looking for our marker.
+          replyCheckedAt.set(reply.id, now)
+          const candidates = bot.chats
+            .filter((c) => !c.home && !c.closed && (c.lastActivityAt ?? 0) >= reply.sentAt - 5_000)
+            .slice(0, 3)
+          for (const c of candidates) {
+            if (reads >= REPLY_READS_PER_PASS) break
+            reads += 1
+            const conv = await read(env, c.id).catch(() => null)
+            if (conv && conversationHasMarker(conv.entries, replyMarker(reply.id))) {
+              reply.chatId = c.id
+              reply.chatTitle = c.displayTitle || c.title
+              dirty = true
+              break
+            }
           }
         }
         if (!reply.chatId) continue
         const chat = bot?.chats.find((c) => c.id === reply.chatId)
         if (chat && (chat.lastActivityAt ?? 0) < reply.sentAt) continue
-        if (now - (replyCheckedAt.get(reply.id) ?? 0) < REPLY_POLL_MS) continue
+        if (reads >= REPLY_READS_PER_PASS) break
+        reads += 1
         replyCheckedAt.set(reply.id, now)
 
-        const conv = await collector.readConversation(currentEnv, reply.chatId).catch(() => null)
+        const conv = await read(env, reply.chatId).catch(() => null)
         if (!conv) continue
         let state = conv.state
         if (!state) {
@@ -853,7 +929,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           dirty = true
         }
       }
-      if (freshlyReady.length > 0) {
+      if (freshlyReady.length > 0 && !stopped) {
         const first = freshlyReady[0]
         lastNotice = {
           tone: 'info',
@@ -865,13 +941,15 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           !isQuietTime(currentSettings.quietHours, new Date(now)) &&
           orca.host.has('notifications.show')
         ) {
-          const preview = first.text.replace(/[#*`>_-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140)
+          const preview =
+            first.text.replace(/[#*`>_-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140) || '已处理完，打开聊天查看'
           await orca.host
             .call('notifications.show', { title: `${first.botName} 回复了 Ops Radar`, body: preview })
             .catch(() => undefined)
         }
       }
       if (dirty) await savePersisted()
+      return dirty
     }
 
     async function dispatchBotMessage(params: {
@@ -1075,7 +1153,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           lastError = null
           await archiveSeenBatches(fast.trashBatches)
           await recordDiskSample()
-          await trackReplies()
+          scheduleReplyTracking()
         }
 
         if (currentEnv) {
@@ -1151,8 +1229,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
         }
         try {
           if (scope === 'storage') {
+            const startedAt = Date.now()
             heavyStorageData = await collector.collectHeavyStorage(env)
             heavyStorageUpdatedAt = Date.now()
+            for (const [p, ov] of keepOverrides) if (ov.at < startedAt) keepOverrides.delete(p)
           } else {
             healthData = await collector.collectHealth(env)
             healthUpdatedAt = Date.now()
@@ -1259,6 +1339,7 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       await publish(false)
       try {
         const res = await collector.toggleKeepMarker(currentEnv, targetPath, keep)
+        keepOverrides.set(targetPath, { pinned: res.pinned, at: Date.now() })
         // Optimistically update heavyStorageData pinned state without forcing an 18s rescan.
         if (heavyStorageData) {
           for (const d of heavyStorageData.extraDirs) {

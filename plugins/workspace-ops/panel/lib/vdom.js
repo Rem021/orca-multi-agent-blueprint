@@ -166,7 +166,8 @@ function patchChildren(parent, oldCh, newCh, ns, flip) {
     let match = null
     if (nc.key != null) {
       const oc = keyed.get(nc.key)
-      if (oc && oc.tag === nc.tag) match = oc
+      // A duplicated key gets its own node instead of sharing (and later losing) the first one.
+      if (oc && oc.tag === nc.tag && !used.has(oc)) match = oc
     } else {
       while (u < unkeyed.length) {
         const oc = unkeyed[u++]
@@ -267,8 +268,11 @@ function setProps(el, oldP, newP, isSvg) {
     if (SKIP_PROPS.has(k)) continue
     const val = newP[k]
     if (k === 'value') {
-      // Never fight the user: a focused field keeps what they are typing.
-      if (el !== document.activeElement && el.value !== String(val ?? '')) el.value = val ?? ''
+      // Never fight the user: a focused field keeps what they are typing, unless the app itself
+      // changed the value (e.g. clearing the composer after sending).
+      const next = String(val ?? '')
+      const focused = el === document.activeElement
+      if (el.value !== next && (!focused || String(oldP.value ?? '') !== next)) el.value = next
       continue
     }
     if (oldP[k] === val && k !== 'checked') continue
@@ -278,12 +282,8 @@ function setProps(el, oldP, newP, isSvg) {
       else el.className = next
     } else if (k === 'style') {
       setStyle(el, oldP.style, val)
-    } else if (k.startsWith('on') && typeof val === 'function') {
-      const type = k.slice(2).toLowerCase()
-      /** @type {Record<string, ((e: Event) => void) | undefined>} */
-      const store = (el.__handlers = el.__handlers || {})
-      if (!store[type]) el.addEventListener(type, (/** @type {Event} */ e) => store[type]?.(e))
-      store[type] = val
+    } else if (k.startsWith('on') && (typeof val === 'function' || typeof oldP[k] === 'function' || val == null)) {
+      setHandler(el, k.slice(2).toLowerCase(), typeof val === 'function' ? val : undefined)
     } else if (BOOLEAN_PROPS.has(k) && !isSvg) {
       el[k] = Boolean(val)
     } else if (val === false || val === null || val === undefined) {
@@ -302,11 +302,28 @@ function removeProp(el, k, val, isSvg) {
   } else if (k === 'style') {
     setStyle(el, val, null)
   } else if (k.startsWith('on') && typeof val === 'function') {
-    if (el.__handlers) el.__handlers[k.slice(2).toLowerCase()] = undefined
+    setHandler(el, k.slice(2).toLowerCase(), undefined)
   } else if (BOOLEAN_PROPS.has(k) && !isSvg) {
     el[k] = false
   } else {
     el.removeAttribute(k)
+  }
+}
+
+/**
+ * One real listener per event type; swapping or clearing the handler only updates the store, so
+ * a handler that comes back never ends up registered twice.
+ * @param {any} el @param {string} type @param {((e: Event) => void) | undefined} fn
+ */
+function setHandler(el, type, fn) {
+  /** @type {Record<string, ((e: Event) => void) | undefined>} */
+  const store = (el.__handlers = el.__handlers || {})
+  /** @type {Set<string>} */
+  const registered = (el.__registered = el.__registered || new Set())
+  store[type] = fn
+  if (fn && !registered.has(type)) {
+    registered.add(type)
+    el.addEventListener(type, (/** @type {Event} */ e) => store[type]?.(e))
   }
 }
 

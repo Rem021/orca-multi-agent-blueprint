@@ -283,18 +283,24 @@ const actions = {
   dismiss(fingerprint) {
     state.hidden.add(fingerprint)
     scheduleRender()
-    void req('ops.dismissAlert', { fingerprint })
+    void req('ops.dismissAlert', { fingerprint }).then((res) => {
+      if (!res) rollback(() => state.hidden.delete(fingerprint))
+    })
   },
   mute(fingerprint, title, muted) {
     if (muted) state.hidden.add(fingerprint)
     scheduleRender()
-    void req('ops.muteAlert', { fingerprint, muted, title })
+    void req('ops.muteAlert', { fingerprint, muted, title }).then((res) => {
+      if (!res && muted) rollback(() => state.hidden.delete(fingerprint))
+    })
   },
   markSeen(ids) {
     for (const id of ids) state.seenReplies.add(id)
     for (const id of ids) delete state.ui.expanded[`r:${id}`]
     scheduleRender()
-    void req('ops.markRepliesSeen', { ids })
+    void req('ops.markRepliesSeen', { ids }).then((res) => {
+      if (!res) rollback(() => ids.forEach((id) => state.seenReplies.delete(id)))
+    })
   },
   setSetting(key, value) {
     void req('ops.updateSetting', { key, value })
@@ -350,14 +356,21 @@ const actions = {
     })
   },
   loadBatchItems(id) {
+    if (loadingBatches.has(id)) return
+    loadingBatches.add(id)
     void orca.plugin
       .request('ops.batchItems', { id }, { timeoutMs: 20_000 })
       .then((/** @type {{ items: TrashItem[] }} */ out) => {
+        loadingBatches.delete(id)
         state.ui.batchItems = { ...state.ui.batchItems, [id]: out?.items ?? [] }
         scheduleRender()
       })
       .catch(() => {
-        state.ui.batchItems = { ...state.ui.batchItems, [id]: [] }
+        // Keep the preview items; the row can try again next time it opens.
+        const { [id]: _drop, ...rest } = state.ui.batchItems
+        state.ui.batchItems = rest
+        loadingBatches.delete(id)
+        showToast('warning', t('没能读取这批的完整清单', 'Could not load the full list'))
         scheduleRender()
       })
   },
@@ -415,6 +428,15 @@ const actions = {
     }
   }
 }
+
+/** Undo an optimistic change after its request failed. @param {() => void} fn */
+function rollback(fn) {
+  fn()
+  scheduleRender()
+}
+
+/** @type {Set<string>} */
+const loadingBatches = new Set()
 
 /** @param {boolean} ok */
 function markSaved(ok) {

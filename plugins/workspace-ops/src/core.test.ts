@@ -625,6 +625,26 @@ describe('bot replies, quiet hours, disk trend and orchestration', () => {
     assert.equal(extractBotReply(legacy, marker, 'done').text, '结论：没有要处理的事')
   })
 
+  test('extractBotReply stops at the next question a person asks, not at injected mail', () => {
+    const marker = replyMarker('a1')
+    const handoff = { kind: 'message', role: 'user', text: `──── From: PLUGIN:WORKSPACE-OPS-RADAR ────\n（${marker}）` }
+    const answerA = { kind: 'message', role: 'assistant', text: 'A 的结论' }
+    const human = { kind: 'message', role: 'user', text: '顺便帮我看下 WanFuse 的 PR' }
+    const answerB = { kind: 'message', role: 'assistant', text: 'B 的结论' }
+    // Still working on B: A's answer is final because the person moved on.
+    assert.deepEqual(extractBotReply([handoff, answerA, human, answerB], marker, 'working'), { status: 'ready', text: 'A 的结论' })
+    // Injected mail or a resume prompt does not end the answer.
+    const resume = { kind: 'message', role: 'user', text: 'Continue where you left off.' }
+    const mail = { kind: 'message', role: 'user', text: '──── From: ORCA:ITEMS (orca:items) (status) ────' }
+    assert.deepEqual(extractBotReply([handoff, resume, answerA, mail, answerB], marker, 'done'), { status: 'ready', text: 'B 的结论' })
+    // A person typing before any answer does not end it either.
+    assert.deepEqual(extractBotReply([handoff, human, answerB], marker, 'done'), { status: 'ready', text: 'B 的结论' })
+    // Answered only through tools (NO_REPLY): ready, with no text.
+    const toolOnly = [handoff, { kind: 'tool', role: null, text: null }, { kind: 'message', role: 'assistant', text: 'NO_REPLY' }]
+    assert.deepEqual(extractBotReply(toolOnly, marker, 'done'), { status: 'ready', text: '' })
+    assert.equal(extractBotReply([handoff], marker, 'done').status, 'pending')
+  })
+
   test('isQuietTime handles same-day and overnight windows', () => {
     const at = (h: number, m = 0) => new Date(2026, 10, 30, h, m)
     const night = normalizeQuietHours({ enabled: true, start: 23 * 60, end: 8 * 60 })
@@ -691,6 +711,8 @@ describe('bot replies, quiet hours, disk trend and orchestration', () => {
       escalatedMap: {}
     }
     assert.ok(evaluateAlerts(base).some((a) => a.fingerprint === 'job:backup-media:warn'))
+    const dup = evaluateAlerts({ ...base, doctor: { ...base.doctor, ok: false, attention: ['x'.repeat(90) + 'a', 'x'.repeat(90) + 'b'] } })
+    assert.equal(dup.filter((a) => a.category === 'doctor').length, 1, 'alerts sharing a fingerprint are merged')
     const muted = evaluateAlerts({ ...base, mutedFingerprints: new Set(['job:backup-media:warn']) })
     assert.ok(!muted.some((a) => a.fingerprint === 'job:backup-media:warn'))
     const stalled = evaluateAlerts({

@@ -184,7 +184,7 @@ function ReplyRow(ctx, id, reply) {
     leave: true,
     leading: h('span', { class: 'glyph tone-info' }, icon('bot', { size: 15 })),
     title: t(`${reply.botName} 回复了你`, `${reply.botName} replied`),
-    subtitle: open ? cleanSubject(reply.subject) : plainText(reply.text),
+    subtitle: open ? cleanSubject(reply.subject) : plainText(reply.text) || t('已处理完，没写文字结论', 'Done, no written answer'),
     trailing: h('span', { class: 'meta num' }, formatAgo(reply.repliedAt, ctx.now)),
     onClick: () => ctx.a.toggle(id),
     children: Collapse({
@@ -192,7 +192,9 @@ function ReplyRow(ctx, id, reply) {
       children: h(
         'div',
         { class: 'row-detail reply-body' },
-        markdown(reply.text, { onLink: ctx.a.openUrl }),
+        reply.text
+          ? markdown(reply.text, { onLink: ctx.a.openUrl })
+          : h('p', { class: 'hint' }, t('它已经处理完这条，但没有在聊天里写文字结论（可能直接用工具处理了），打开聊天看看。', 'It finished but left no written answer; open the chat to see.')),
         h(
           'div',
           { class: 'inline-actions' },
