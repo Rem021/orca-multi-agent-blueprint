@@ -733,6 +733,7 @@ describe('bot replies, quiet hours, disk trend and orchestration', () => {
     assert.equal(compact.items.length, 6)
     assert.equal(compact.items[0].sizeBytes, 190)
     assert.equal(compact.itemsTruncated, true)
+    assert.ok(compact.items.every((it) => it.stagedPath === ''), 'staging paths stay out of panel pushes')
     assert.equal(compactTrashBatches([{ ...batch, items: items.slice(0, 3) }])[0].itemsTruncated, undefined)
   })
 })
