@@ -1,29 +1,37 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  appendDiskSample,
   buildBotEscalationBrief,
   buildGovernorGcArgs,
   buildStatusBarState,
   buildStorageOffenders,
+  compactTrashBatches,
+  computeDiskTrend,
   computeNextGcAt,
   DAY_MS,
   DEFAULT_HYGIENE_CONFIG,
   evaluateAlerts,
+  extractBotReply,
+  findStalledWorkers,
   formatBytes,
   formatDurationCompact,
   HOUR_MS,
   isAllowedArchiveWorktree,
   isAllowedKeepTarget,
   isAllowedManifestPath,
+  isQuietTime,
   MIN_MS,
+  normalizeQuietHours,
   parseDfOutput,
   parseGovernorGcArgs,
   parseHumanBytes,
   parseHygieneLog,
+  replyMarker,
   sanitizeArchiveTopic,
   selectBotChat,
   upsertEnvKeys
 } from './core.ts'
-import type { BotInfo, OpsSettings } from './protocol.ts'
+import type { BotInfo, OpsSettings, TrashBatch } from './protocol.ts'
 
 const BASE_SETTINGS: OpsSettings = {
   botName: 'Ram',
@@ -594,5 +602,115 @@ describe('alert engine, Bot brief & status bar', () => {
     const healthy = selectBotChat({ bot, preference: 'auto', nowMs: now })
     assert.equal(healthy.chatArg, null)
     assert.equal(healthy.fellBackFromHome, false)
+  })
+})
+
+describe('bot replies, quiet hours, disk trend and orchestration', () => {
+  test('extractBotReply returns the final answer after our marker once the turn is done', () => {
+    const marker = replyMarker('k3f9-ab12')
+    const entries = [
+      { kind: 'message', role: 'user', text: 'earlier question' },
+      { kind: 'message', role: 'assistant', text: 'earlier answer' },
+      { kind: 'message', role: 'user', text: `──── From: PLUGIN:WORKSPACE-OPS-RADAR ────\nSubject: x\n…（${marker}）` },
+      { kind: 'message', role: 'assistant', text: '正在核对…' },
+      { kind: 'tool', role: null, text: null },
+      { kind: 'message', role: 'assistant', text: '结论：没有要处理的事\n\nNO_REPLY' }
+    ]
+    assert.deepEqual(extractBotReply(entries, marker, 'done'), { status: 'ready', text: '结论：没有要处理的事' })
+    assert.equal(extractBotReply(entries, marker, 'working').status, 'pending')
+    assert.equal(extractBotReply(entries, marker, null).status, 'pending')
+    assert.equal(extractBotReply(entries.slice(0, 2), marker, 'done').status, 'missing')
+    // Handoffs sent before markers existed fall back to the newest plugin message.
+    const legacy = entries.map((e, i) => (i === 2 ? { ...e, text: '──── From: PLUGIN:WORKSPACE-OPS-RADAR ────\nSubject: old' } : e))
+    assert.equal(extractBotReply(legacy, marker, 'done').text, '结论：没有要处理的事')
+  })
+
+  test('isQuietTime handles same-day and overnight windows', () => {
+    const at = (h: number, m = 0) => new Date(2026, 10, 30, h, m)
+    const night = normalizeQuietHours({ enabled: true, start: 23 * 60, end: 8 * 60 })
+    assert.equal(isQuietTime(night, at(23, 30)), true)
+    assert.equal(isQuietTime(night, at(3)), true)
+    assert.equal(isQuietTime(night, at(8)), false)
+    assert.equal(isQuietTime(night, at(12)), false)
+    const lunch = normalizeQuietHours({ enabled: true, start: 12 * 60, end: 13 * 60 })
+    assert.equal(isQuietTime(lunch, at(12, 30)), true)
+    assert.equal(isQuietTime(lunch, at(13, 1)), false)
+    assert.equal(isQuietTime({ ...night, enabled: false }, at(3)), false)
+    assert.deepEqual(normalizeQuietHours({ enabled: 'yes', start: 99999, end: -5 }), { enabled: false, start: 1439, end: 0 })
+  })
+
+  test('disk samples keep one per 15 minutes and the trend predicts the warning line', () => {
+    const now = Date.UTC(2026, 10, 30, 12)
+    let samples: { t: number; freePct: number; availBytes: number; totalBytes: number }[] = []
+    // 3 days of a disk losing 1 point per day, sampled every 10 minutes.
+    for (let t = now - 3 * DAY_MS; t <= now; t += 10 * MIN_MS) {
+      const freePct = 40 - (t - (now - 3 * DAY_MS)) / DAY_MS
+      samples = appendDiskSample(samples, { t, freePct, availBytes: 0, totalBytes: 1 })
+    }
+    const gaps = samples.slice(1).map((s, i) => s.t - samples[i].t)
+    assert.ok(gaps.every((g) => g >= 15 * MIN_MS), 'samples are at least 15 minutes apart')
+    const trend = computeDiskTrend(samples, 15, now)
+    assert.ok(trend.ratePctPerDay !== null && Math.abs(trend.ratePctPerDay + 1) < 0.05)
+    assert.ok(trend.daysToWarn !== null && Math.abs(trend.daysToWarn - 22) < 0.6)
+    assert.ok(trend.points.length > 10 && trend.points.length <= 84)
+    // Not enough history yet: no rate, no prediction.
+    const young = computeDiskTrend(samples.slice(-3), 15, now)
+    assert.equal(young.ratePctPerDay, null)
+    // A filling-up-free disk (growing free space) predicts nothing.
+    const growing = samples.map((s) => ({ ...s, freePct: 80 - s.freePct }))
+    assert.equal(computeDiskTrend(growing, 15, now).daysToWarn, null)
+  })
+
+  test('findStalledWorkers flags exited workers whose task is still open', () => {
+    const rows = [
+      { dispatchId: 'a', taskId: 'ta', state: 'ready', outcome: 'in_progress', liveness: 'exited', terminalState: 'active', workspace: 'r::/w/a' },
+      { dispatchId: 'b', taskId: 'tb', state: 'succeeded', outcome: null, liveness: 'exited', terminalState: 'released', workspace: 'r::/w/b' },
+      { dispatchId: 'c', taskId: 'tc', state: 'ready', outcome: null, liveness: 'running', terminalState: 'active', workspace: 'r::/w/c' }
+    ]
+    const stalled = findStalledWorkers(rows, (raw) => ({ id: raw === 'r::/w/a' ? 'ws-a' : null, name: raw.split('/').pop() ?? raw, path: raw.split('::')[1] ?? '' }))
+    assert.equal(stalled.length, 1)
+    assert.deepEqual(stalled[0], { dispatchId: 'a', taskId: 'ta', state: 'ready/in_progress', workspaceId: 'ws-a', workspaceName: 'a', path: '/w/a' })
+  })
+
+  test('evaluateAlerts drops muted fingerprints and raises stalled-worker alerts', () => {
+    const base = {
+      disk: null,
+      jobs: [{ name: 'backup-media', state: 'warn' as const, time: '', lastOk: '', message: 'xattr', seconds: null }],
+      doctor: { checkedAt: null, ok: true, attention: [], advice: [], error: null },
+      audit: { checkedAt: null, healthy: true, globalRulesInSync: true, globalTokens: 0, skillsCount: 0, skillsTokens: 0, oversizedSkills: [], mcpClaude: 0, mcpCodex: 0, projectsAudited: 0, attention: [], advice: [], flaggedProjects: [], error: null },
+      workspaces: [],
+      ephemeralSimulators: [],
+      runningQemu: [],
+      recentRuns: [],
+      recentBatches: [],
+      legacyTotalBytes: 0,
+      strandedTotalBytes: 0,
+      settings: BASE_SETTINGS,
+      nowMs: Date.now(),
+      dismissedFingerprints: new Set<string>(),
+      escalatedMap: {}
+    }
+    assert.ok(evaluateAlerts(base).some((a) => a.fingerprint === 'job:backup-media:warn'))
+    const muted = evaluateAlerts({ ...base, mutedFingerprints: new Set(['job:backup-media:warn']) })
+    assert.ok(!muted.some((a) => a.fingerprint === 'job:backup-media:warn'))
+    const stalled = evaluateAlerts({
+      ...base,
+      stalledWorkers: [{ dispatchId: 'ctx_1', taskId: 't', state: 'ready', workspaceId: 'ws', workspaceName: 'seabiscuit', path: '/w/s' }]
+    })
+    const alert = stalled.find((a) => a.fingerprint === 'worker-stalled:ctx_1')
+    assert.equal(alert?.category, 'orchestration')
+    assert.equal(alert?.workspaceId, 'ws')
+  })
+
+  test('compactTrashBatches keeps only the largest items in panel pushes', () => {
+    const items = Array.from({ length: 20 }, (_, i) => ({
+      index: i, category: 'work_tests', reason: '', originalPath: `/p/${i}`, stagedPath: '', sizeBytes: i * 10, stagedAt: null, project: null
+    }))
+    const batch = { id: 'b', manifestPath: '/m', createdAt: 0, mode: 'daily', inTrash: true, restoredAt: null, totalItems: 20, totalBytes: 1, largestItem: null, categories: [], items } as TrashBatch
+    const [compact] = compactTrashBatches([batch])
+    assert.equal(compact.items.length, 6)
+    assert.equal(compact.items[0].sizeBytes, 190)
+    assert.equal(compact.itemsTruncated, true)
+    assert.equal(compactTrashBatches([{ ...batch, items: items.slice(0, 3) }])[0].itemsTruncated, undefined)
   })
 })

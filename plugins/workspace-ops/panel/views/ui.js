@@ -33,29 +33,38 @@ export function Group(p) {
  */
 export function Row(p) {
   const clickable = Boolean(p.onClick)
+  // Only the row head is pressable: clicks inside an expanded detail (reading, selecting text)
+  // never collapse it, and a click that ends a text selection is ignored.
+  const press = (/** @type {Event} */ e) => {
+    const sel = typeof window !== 'undefined' && window.getSelection ? String(window.getSelection() || '') : ''
+    if (sel) return
+    p.onClick && p.onClick(e)
+  }
   return h(
     'div',
     {
       key: p.key,
       class: cx(['row', p.class, p.tone && `tone-${p.tone}`, { clickable, dense: p.dense }]),
-      role: clickable ? 'button' : undefined,
-      tabindex: clickable ? '0' : undefined,
       title: p.titleAttr,
       enter: p.enter,
-      leave: p.leave,
-      onClick: p.onClick,
-      onKeydown: clickable
-        ? (/** @type {KeyboardEvent} */ e) => {
-            if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
-              e.preventDefault()
-              p.onClick && p.onClick(e)
-            }
-          }
-        : undefined
+      leave: p.leave
     },
     h(
       'div',
-      { class: 'row-main' },
+      {
+        class: 'row-main',
+        role: clickable ? 'button' : undefined,
+        tabindex: clickable ? '0' : undefined,
+        onClick: clickable ? press : undefined,
+        onKeydown: clickable
+          ? (/** @type {KeyboardEvent} */ e) => {
+              if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
+                e.preventDefault()
+                p.onClick && p.onClick(e)
+              }
+            }
+          : undefined
+      },
       p.leading ? h('div', { class: 'row-leading' }, p.leading) : null,
       h(
         'div',

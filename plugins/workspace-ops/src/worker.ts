@@ -255,16 +255,16 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
       const disk = fastData?.disk
       if (!disk) return
       await loadDiskSamples()
-      const before = diskSamples.length
-      const lastT = diskSamples[before - 1]?.t ?? 0
+      const prevLast = diskSamples[diskSamples.length - 1]?.t ?? 0
+      const prevLength = diskSamples.length
       diskSamples = appendDiskSample(diskSamples, {
         t: Date.now(),
         freePct: disk.freePct,
         availBytes: disk.availBytes,
         totalBytes: disk.totalBytes
       })
-      const appended = diskSamples.length !== before || (diskSamples[diskSamples.length - 1]?.t ?? 0) - lastT > 15 * MIN_MS
-      if (appended) {
+      const changed = diskSamples.length !== prevLength || (diskSamples[diskSamples.length - 1]?.t ?? 0) !== prevLast
+      if (changed) {
         try {
           await orca.storage.set(DISK_HISTORY_KEY, diskSamples as unknown as JsonValue)
         } catch {

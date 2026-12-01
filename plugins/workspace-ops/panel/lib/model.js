@@ -44,8 +44,11 @@ export function deriveStatus(snap, now) {
   const updated = isBusy(snap, 'refresh:', true)
     ? t('正在刷新…', 'Refreshing…')
     : t(ago === '刚刚' ? '刚刚更新' : `${ago}更新`, `updated ${ago}`)
+  const due = next ? next - now <= 30_000 : false
   const sub = next
-    ? t(`下次清理 ${formatCountdown(next, now)} · ${updated}`, `Next cleanup ${formatCountdown(next, now)} · ${updated}`)
+    ? due
+      ? t(`即将自动清理 · ${updated}`, `Cleanup due · ${updated}`)
+      : t(`下次清理 ${formatCountdown(next, now)} · ${updated}`, `Next cleanup ${formatCountdown(next, now)} · ${updated}`)
     : updated
   if (snap.status === 'error' || (snap.status === 'loading' && snap.error)) {
     return { tone: 'danger', icon: 'alertCircle', title: t('无法读取运维数据', 'Telemetry unavailable'), sub: snap.error || sub }

@@ -9,7 +9,6 @@ import {
   categoryLabel,
   formatAgo,
   formatBytes,
-  formatCountdown,
   formatDayTime,
   formatIn,
   formatTokens,
@@ -29,8 +28,7 @@ function snapOf(ctx) {
   return /** @type {OpsSnapshot} */ (ctx.snap)
 }
 
-/** @param {Ctx} ctx */
-function back(ctx) {
+function back() {
   return t('总览', 'Overview')
 }
 
@@ -42,7 +40,7 @@ export function CleanupPage(ctx) {
   return h(
     'div',
     { class: 'page-body' },
-    PageHeader({ title: t('清理', 'Cleanup'), onBack: ctx.a.pop, backLabel: back(ctx) }),
+    PageHeader({ title: t('清理', 'Cleanup'), onBack: ctx.a.pop, backLabel: back() }),
     h(
       'div',
       { class: 'page-tabs' },
@@ -320,7 +318,7 @@ export function StoragePage(ctx) {
     PageHeader({
       title: t('空间', 'Space'),
       onBack: ctx.a.pop,
-      backLabel: back(ctx),
+      backLabel: back(),
       actions: Button({ kind: 'quiet', icon: 'refresh', class: busy ? 'spinning' : '', disabled: busy, title: t('重新扫描（约 20 秒）', 'Rescan (~20s)'), onClick: () => ctx.a.refresh('storage') })
     }),
     total > 0
@@ -442,7 +440,7 @@ export function AgentsPage(ctx) {
   return h(
     'div',
     { class: 'page-body' },
-    PageHeader({ title: t('Agent', 'Agents'), onBack: ctx.a.pop, backLabel: back(ctx) }),
+    PageHeader({ title: t('Agent', 'Agents'), onBack: ctx.a.pop, backLabel: back() }),
     h(
       'div',
       { class: 'page-tabs' },
@@ -532,7 +530,7 @@ export function BotPage(ctx) {
   return h(
     'div',
     { class: 'page-body bot-page' },
-    PageHeader({ title: route.botName, onBack: ctx.a.pop, backLabel: back(ctx) }),
+    PageHeader({ title: route.botName, onBack: ctx.a.pop, backLabel: back() }),
     bots.length > 1
       ? h(
           'div',
@@ -605,7 +603,8 @@ export function BotPage(ctx) {
           key: 'history',
           title: t('发送记录', 'Sent'),
           children: Group({
-            children: history.slice(0, 12).map((d) =>
+            children: [
+              ...history.slice(0, ctx.ui.expanded['history-all'] ? 20 : 6).map((d) =>
               Row({
                 key: `d:${d.id}`,
                 dense: true,
@@ -613,7 +612,11 @@ export function BotPage(ctx) {
                 title: cleanSubject(d.subject),
                 subtitle: [d.chatTitle ? cleanChatTitle(d.chatTitle, false) : null, d.fallbackFromHome ? t('自动改发', 'fallback') : null, d.auto ? t('自动', 'auto') : t('手动', 'manual'), formatAgo(d.at, ctx.now), d.ok ? null : d.error].filter(Boolean).join(' · ')
               })
-            )
+              ),
+              history.length > 6 && !ctx.ui.expanded['history-all']
+                ? Row({ key: 'more', class: 'more-row', dense: true, title: t(`显示全部 ${history.length} 条`, `Show all ${history.length}`), onClick: () => ctx.a.toggle('history-all') })
+                : null
+            ]
           })
         })
       : null,
@@ -666,7 +669,7 @@ export function HealthPage(ctx) {
     PageHeader({
       title: t('系统', 'System'),
       onBack: ctx.a.pop,
-      backLabel: back(ctx),
+      backLabel: back(),
       actions: Button({ kind: 'quiet', icon: 'refresh', class: busy ? 'spinning' : '', disabled: busy, title: t('重新体检', 'Re-run checks'), onClick: () => ctx.a.refresh('health') })
     }),
     Section({

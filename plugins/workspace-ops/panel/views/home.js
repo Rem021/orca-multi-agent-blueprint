@@ -561,10 +561,29 @@ function BotSection(ctx) {
         latest
           ? h(
               'div',
-              { key: `r:${latest.id}`, class: cx(['bot-reply', { open: replyOpen }]), onClick: () => ctx.a.toggle('botReply') },
+              {
+                key: `r:${latest.id}`,
+                class: cx(['bot-reply', { open: replyOpen }]),
+                // Collapsed: the whole quote expands it. Open: only "收起" collapses, so reading
+                // and selecting text never closes it.
+                onClick: () => !replyOpen && !String(window.getSelection?.() || '') && ctx.a.toggle('botReply')
+              },
               h('div', { class: 'bot-reply-meta' }, t(`${formatAgo(latest.repliedAt, ctx.now)}的分析`, `Analysis · ${formatAgo(latest.repliedAt, ctx.now)}`), h('span', { class: 'sep' }, '·'), cleanSubject(latest.subject)),
               h('div', { class: 'bot-reply-body' }, markdown(latest.text, { onLink: ctx.a.openUrl, maxBlocks: replyOpen ? undefined : 3 })),
-              markdownBlockCount(latest.text) > 3 ? h('div', { class: 'bot-reply-more' }, replyOpen ? t('收起', 'Less') : t('展开全文', 'Read all')) : null
+              markdownBlockCount(latest.text) > 3
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'link bot-reply-more',
+                      onClick: (/** @type {Event} */ e) => {
+                        e.stopPropagation()
+                        ctx.a.toggle('botReply')
+                      }
+                    },
+                    replyOpen ? t('收起', 'Less') : t('展开全文', 'Read all')
+                  )
+                : null
             )
           : lastSaid
             ? h('div', { key: 'said', class: 'bot-reply quiet' }, h('div', { class: 'bot-reply-body clamp' }, plainText(lastSaid.lastSaid, 240)))

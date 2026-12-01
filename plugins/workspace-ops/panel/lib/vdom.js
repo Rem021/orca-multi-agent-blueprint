@@ -40,7 +40,7 @@ function flatten(list, out) {
   }
 }
 
-/** @param {any} value */
+/** @param {any} value @returns {string} */
 export function cx(value) {
   if (!value) return ''
   if (typeof value === 'string') return value
@@ -280,8 +280,9 @@ function setProps(el, oldP, newP, isSvg) {
       setStyle(el, oldP.style, val)
     } else if (k.startsWith('on') && typeof val === 'function') {
       const type = k.slice(2).toLowerCase()
+      /** @type {Record<string, ((e: Event) => void) | undefined>} */
       const store = (el.__handlers = el.__handlers || {})
-      if (!store[type]) el.addEventListener(type, (/** @type {Event} */ e) => store[type] && store[type](e))
+      if (!store[type]) el.addEventListener(type, (/** @type {Event} */ e) => store[type]?.(e))
       store[type] = val
     } else if (BOOLEAN_PROPS.has(k) && !isSvg) {
       el[k] = Boolean(val)
@@ -315,7 +316,9 @@ function setStyle(el, prev, next) {
     el.setAttribute('style', next)
     return
   }
+  /** @type {Record<string, any>} */
   const p = prev && typeof prev === 'object' ? prev : {}
+  /** @type {Record<string, any>} */
   const n = next && typeof next === 'object' ? next : {}
   for (const k in p) if (!(k in n)) el.style.removeProperty(k.startsWith('--') ? k : toKebab(k))
   for (const k in n) {

@@ -1,5 +1,12 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import type { FastTelemetry, HealthTelemetry, OpsCollector, ResolvedEnv, StorageTelemetry } from './collectors.ts'
+import type {
+  FastTelemetry,
+  HealthTelemetry,
+  OpsCollector,
+  OrchestrationTelemetry,
+  ResolvedEnv,
+  StorageTelemetry
+} from './collectors.ts'
 import { DEFAULT_HYGIENE_CONFIG, normalizeHygieneConfig } from './core.ts'
 import type { HygieneConfig, OpsSnapshot } from './protocol.ts'
 import { createWorker, deactivate } from './worker.ts'
@@ -30,6 +37,11 @@ function makeMockCollector(overrides: {
   savedHygiene?: HygieneConfig[]
   homeChatFailed?: boolean
   heavyCount?: { n: number }
+  /** The Bot's answer: when set, `readConversation` replays the last handoff followed by it. */
+  replyText?: string
+  orchestration?: OrchestrationTelemetry
+  heavyDelayMs?: number
+  sentBodies?: string[]
 } = {}): OpsCollector {
   const env = makeEnv()
   const nowSec = Math.floor(Date.now() / 1000) - 1800
@@ -40,6 +52,7 @@ function makeMockCollector(overrides: {
   const archiveCalls = overrides.archiveCalls ?? []
   const savedHygiene = overrides.savedHygiene ?? []
   const heavyCount = overrides.heavyCount ?? { n: 0 }
+  const sentBodies = overrides.sentBodies ?? []
 
   return {
     async collectFast(): Promise<FastTelemetry> {
@@ -108,7 +121,7 @@ function makeMockCollector(overrides: {
                 closed: false,
                 failed: Boolean(overrides.homeChatFailed),
                 failedAt: overrides.homeChatFailed ? Date.now() - 5_000 : null,
-                lastActivityAt: Date.now() - 5_000,
+                lastActivityAt: overrides.replyText && sentBodies.length ? Date.now() + 1_000 : Date.now() - 5_000,
                 lastAsked: '',
                 lastSaid: ''
               },
@@ -163,6 +176,7 @@ function makeMockCollector(overrides: {
       }
     },
     async collectHeavyStorage() {
+      if (overrides.heavyDelayMs) await new Promise((r) => setTimeout(r, overrides.heavyDelayMs))
       heavyCount.n += 1
       return {
         triage: {
@@ -268,8 +282,21 @@ function makeMockCollector(overrides: {
     },
     async sendToBot(_env, params) {
       sentCalls.push({ botName: params.botName, subject: params.subject, mode: params.mode, chatId: params.chatId ?? null })
+      sentBodies.push(params.body)
       return { ok: true, error: null }
-    }
+    },
+    readConversation: overrides.replyText
+      ? async () => ({
+          state: 'done',
+          entries: [
+            { kind: 'message', role: 'user', text: sentBodies[sentBodies.length - 1] ?? '' },
+            { kind: 'message', role: 'assistant', text: '正在核对…' },
+            { kind: 'tool', role: null, text: null },
+            { kind: 'message', role: 'assistant', text: overrides.replyText ?? '' }
+          ]
+        })
+      : undefined,
+    collectOrchestration: overrides.orchestration ? async () => overrides.orchestration! : undefined
   }
 }
 
@@ -689,6 +716,207 @@ describe('Workspace Ops Radar worker', () => {
       assert.equal(pinnedNew.settings.botChatId, 'new')
       await worker.request('ops.escalateBot', { mode: 'handoff' })
       assert.equal(sentCalls[1].chatId, 'new')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('reads the Bot answer back into the panel after a handoff', async () => {
+    const sentBodies: string[] = []
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({ sentBodies, replyText: '**结论**：没有要立刻处理的事。\n\nNO_REPLY' })), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      await worker.request('ops.refresh', { scope: 'fast' })
+      const sent = (await worker.request('ops.escalateBot', { mode: 'handoff', customNote: '哪些空间能清理？' })) as OpsSnapshot
+      assert.equal(sent.replies.length, 1)
+      assert.equal(sent.replies[0].status, 'pending')
+      assert.equal(sent.replies[0].chatId, 'chat-home')
+      assert.ok(sent.replies[0].subject.includes('主人提问'))
+      assert.ok(sentBodies[0].includes(`ops-radar#${sent.replies[0].id}`), 'handoff body carries the reply marker')
+      assert.ok(sentBodies[0].includes('不要用 orchestration reply'), 'bot is told how replies come back')
+
+      const after = (await worker.request('ops.refresh', { scope: 'fast' })) as OpsSnapshot
+      assert.equal(after.replies[0].status, 'ready')
+      assert.equal(after.replies[0].text, '**结论**：没有要立刻处理的事。')
+      assert.equal(after.replies[0].seen, false)
+      assert.ok(after.lastActionNotice?.message.includes('已回复'))
+
+      const seen = (await worker.request('ops.markRepliesSeen', {})) as OpsSnapshot
+      assert.equal(seen.replies[0].seen, true)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('focuses the exact terminal an agent reported from, falling back to the workspace', async () => {
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-1', kind: 'worktree', name: 'Mac｜Ops', project: 'Mac', path: '/tmp/ws-1', branch: 'b', hostId: 'local', status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: Date.now() } }
+          ],
+          truncated: false
+        },
+        'terminal.focus': { focused: true },
+        'workspace.open': { opened: true },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector()), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      await worker.request('ops.refresh', { scope: 'fast' })
+      await worker.emit('agent.status.changed', { workspaceId: 'ws-1', workspaceListId: 'ws-1', paneKey: 'p', terminalId: 'term-9', state: 'waiting', receivedAt: Date.now() })
+      const snap = (await worker.request('ops.snapshot')) as OpsSnapshot
+      assert.equal(snap.live.workspaces[0].terminalId, 'term-9')
+      const viaTerminal = (await worker.request('ops.focusWorkspace', { workspaceId: 'ws-1' })) as { focused: boolean; via: string }
+      assert.deepEqual(viaTerminal, { focused: true, via: 'terminal' })
+      assert.deepEqual(host.callsOf('terminal.focus').at(-1), { terminalId: 'term-9' })
+      const viaWorkspace = (await worker.request('ops.focusWorkspace', { workspaceId: 'ws-unknown' })) as { via: string }
+      assert.equal(viaWorkspace.via, 'workspace')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('mutes an alert until it is unmuted and serves batch items on demand', async () => {
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({ jobState: 'warn' })), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      const before = (await worker.request('ops.refresh', { scope: 'fast' })) as OpsSnapshot
+      const fp = 'job:backup-hot:warn'
+      assert.ok(before.alerts.some((a) => a.fingerprint === fp))
+      const muted = (await worker.request('ops.muteAlert', { fingerprint: fp, muted: true, title: 'backup-hot 告警' })) as OpsSnapshot
+      assert.ok(!muted.alerts.some((a) => a.fingerprint === fp))
+      assert.equal(muted.mutedAlerts[0].fingerprint, fp)
+      assert.equal(muted.counts.warnAlerts, 0)
+      const unmuted = (await worker.request('ops.muteAlert', { fingerprint: fp, muted: false })) as OpsSnapshot
+      assert.ok(unmuted.alerts.some((a) => a.fingerprint === fp))
+
+      const items = (await worker.request('ops.batchItems', { id: before.cleanup.governor.recentBatches[0].id })) as { items: unknown[] }
+      assert.ok(Array.isArray(items.items))
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('quiet hours hold automatic handoffs back until the window ends', async () => {
+    const sentCalls: { botName: string; subject: string; mode: string }[] = []
+    const now = new Date()
+    const minute = now.getHours() * 60 + now.getMinutes()
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'critical', desktopNotifications: true },
+      storage: {
+        'ops-radar-state-v1': {
+          version: 1,
+          quietHours: { enabled: true, start: (minute + 1380) % 1440, end: (minute + 60) % 1440 }
+        }
+      },
+      results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({ jobState: 'fail', sentCalls })), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      const quiet = (await worker.request('ops.refresh', { scope: 'fast' })) as OpsSnapshot
+      assert.equal(quiet.settings.quietHours.enabled, true)
+      assert.equal(sentCalls.length, 0)
+      assert.equal(host.callsOf('notifications.show').length, 0)
+
+      await worker.request('ops.updateSettings', { quietHours: { enabled: false, start: 0, end: 0 } })
+      await worker.request('ops.refresh', { scope: 'fast' })
+      assert.equal(sentCalls.length, 1)
+      assert.ok(host.callsOf('notifications.show').length >= 1)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('flags orchestration workers that exited without reporting', async () => {
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      results: {
+        'workspace.list': {
+          workspaces: [{ id: 'ws-sea', kind: 'worktree', name: 'WanFuse｜seabiscuit', project: 'WanFuse', path: '/w/seabiscuit', branch: 'b', hostId: 'local' }],
+          truncated: false
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const orchestration: OrchestrationTelemetry = {
+      active: 3,
+      reclaimable: 2,
+      error: null,
+      rows: [
+        { dispatchId: 'ctx_a', taskId: 'task_a', state: 'ready', outcome: 'in_progress', liveness: 'exited', terminalState: 'active', workspace: 'repo::/w/seabiscuit' },
+        { dispatchId: 'ctx_b', taskId: 'task_b', state: 'succeeded', outcome: null, liveness: 'exited', terminalState: 'released', workspace: 'repo::/w/other' }
+      ]
+    }
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({ orchestration })), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      const snap = (await worker.request('ops.refresh', { scope: 'all' })) as OpsSnapshot
+      assert.equal(snap.live.orchestration.active, 3)
+      assert.equal(snap.live.orchestration.stalled.length, 1)
+      assert.equal(snap.live.orchestration.stalled[0].workspaceId, 'ws-sea')
+      const alert = snap.alerts.find((a) => a.fingerprint === 'worker-stalled:ctx_a')
+      assert.ok(alert)
+      assert.equal(alert?.workspaceId, 'ws-sea')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('a slow storage scan never blocks a button press', async () => {
+    const gcCalls: { mode: string; apply: boolean }[] = []
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({ gcCalls, heavyDelayMs: 400 })), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      await worker.request('ops.refresh', { scope: 'fast' })
+      let storageDone = false
+      const storage = worker.request('ops.refresh', { scope: 'storage' }).then(() => {
+        storageDone = true
+      })
+      const started = Date.now()
+      const gc = (await worker.request('ops.runGc', { mode: 'daily', apply: false })) as OpsSnapshot
+      assert.equal(gcCalls.length, 1)
+      assert.equal(storageDone, false, 'the gc preview returned while the storage scan was still running')
+      assert.ok(Date.now() - started < 350)
+      assert.ok(gc.busyActions.includes('refresh:storage'))
+      await storage
+      const settled = (await worker.request('ops.snapshot')) as OpsSnapshot
+      assert.ok(!settled.busyActions.includes('refresh:storage'))
+      assert.ok(settled.storage.scannedAt)
     } finally {
       await worker.deactivate()
     }

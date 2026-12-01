@@ -882,13 +882,13 @@ const DISK_TREND_WINDOW_MS = 3 * DAY_MS
 const DISK_TREND_MIN_SPAN_MS = 6 * HOUR_MS
 const DISK_SPARK_BUCKETS = 84
 
-/** Keep one sample per 15 minutes for 7 days; a newer sample inside the gap replaces the last one. */
+/** Keep at most one sample per 15 minutes for 7 days; samples inside the gap are skipped. */
 export function appendDiskSample(samples: DiskSample[], next: DiskSample): DiskSample[] {
   if (!Number.isFinite(next.freePct) || !Number.isFinite(next.t)) return samples
   const kept = samples.filter((s) => next.t - s.t < DISK_SAMPLE_KEEP_MS && s.t <= next.t)
   const last = kept[kept.length - 1]
-  if (last && next.t - last.t < DISK_SAMPLE_GAP_MS) kept[kept.length - 1] = next
-  else kept.push(next)
+  if (last && next.t - last.t < DISK_SAMPLE_GAP_MS) return kept
+  kept.push(next)
   return kept
 }
 
