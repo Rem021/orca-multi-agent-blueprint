@@ -241,7 +241,7 @@ def resolve_projects_root(explicit_root: str | None = None, home: Path | None = 
     h = home or Path.home()
     if explicit_root:
         p = Path(explicit_root).expanduser().resolve()
-        if not p.is_dir():
+        if not p.is_dir() and not (resolve_ai_root(p) and p.parent.is_dir() and not os.path.lexists(p)):
             raise GovernorError(f"Projects root is unavailable: {p}")
         if (p / "AI/Projects").is_dir():
             return p / "AI/Projects"
@@ -263,7 +263,9 @@ def resolve_projects_root(explicit_root: str | None = None, home: Path | None = 
     else:
         vol = cfg.get("AI_VOLUME_PATH") or cfg.get("INTERNAL_WORKSPACE_PATH") or str(h / "AI-Workspace")
     cand = Path(vol).expanduser() / "AI/Projects"
-    if cand.is_dir():
+    # A mounted workspace may not have any projects yet. Keep its empty collection as the
+    # target so home-cache housekeeping can still run without scanning another checkout.
+    if cand.is_dir() or (cand.parent.is_dir() and not os.path.lexists(cand)):
         return cand
     if cfg.get("AI_VOLUME_PATH") or cfg.get("INTERNAL_WORKSPACE_PATH") or storage_mode in ("internal", "external"):
         raise GovernorError(f"Configured projects root is unavailable: {cand}")
