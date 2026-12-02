@@ -59,6 +59,69 @@ class AgentGovernorTests(unittest.TestCase):
                 pass
         self.tmp.cleanup()
 
+    def test_inventory_counts_allocated_blocks_once_without_following_profile_links(self):
+        account = self.root / "profile"
+        sessions = account / "sessions"
+        history = self.root / "shared-history"
+        sessions.mkdir(parents=True)
+        history.mkdir()
+        stored = sessions / "rollout"
+        stored.write_bytes(os.urandom(8192))
+        os.link(stored, history / "duplicate")
+        (account / "shared").symlink_to(history, target_is_directory=True)
+        (account / "dangling").symlink_to(account / "absent")
+        db = account / "state.sqlite-wal"
+        db.write_bytes(os.urandom(4096))
+        args = ag.build_parser().parse_args(["inventory", "--root", str(account), "--root", str(history)])
+        rep = ag.run_inventory(args)
+        self.assertFalse(rep["incomplete"])
+        profile, shared = rep["roots"]
+        self.assertEqual(profile["symlinks_skipped"], 2)
+        self.assertEqual(shared["allocated_bytes"], history.stat().st_blocks * 512)
+        groups = {(r["name"], r["kind"]): r["allocated_bytes"] for r in profile["groups"]}
+        self.assertEqual(groups[("sessions", "directory")], (sessions.stat().st_blocks + stored.stat().st_blocks) * 512)
+        self.assertEqual(groups[(".", "database_files")], db.stat().st_blocks * 512)
+
+    def test_inventory_reports_incomplete_coverage_and_rejects_overlapping_roots(self):
+        def inventory(*roots):
+            argv = ["inventory"]
+            for root in roots:
+                argv.extend(["--root", str(root)])
+            return ag.run_inventory(ag.build_parser().parse_args(argv))
+        alias = self.home / "link"
+        alias.symlink_to(self.projects)
+        report = inventory(alias, self.home / "missing")
+        self.assertTrue(report["incomplete"])
+        self.assertEqual([row["status"] for row in report["roots"]], ["symlink", "missing"])
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            inventory(self.home, self.home / ".codex")
+        different_case = self.home.with_name(self.home.name.upper())
+        if different_case.is_dir() and different_case.samefile(self.home):
+            with self.assertRaisesRegex(ValueError, "disjoint"):
+                inventory(self.home, different_case / ".codex")
+        with mock.patch.object(os, "scandir", side_effect=PermissionError(errno.EACCES, "denied")):
+            partial = inventory(self.home)
+        self.assertTrue(partial["incomplete"])
+        self.assertEqual(partial["roots"][0]["error_samples"], [{"group": ".", "errno": errno.EACCES}])
+
+    def test_audit_layout_names_are_advisory_and_ignore_symlinks(self):
+        proj = self.projects / "sample"
+        for zone in ag.FOUR_ZONES:
+            (proj / zone).mkdir(parents=True)
+        reports = proj / "reports"
+        for name in ["2026-11-01-topic", "20261101-主题", "20261101_主题", "20260230-impossible", "topic-20261101", "2026-11-01"]:
+            (reports / name).mkdir()
+        (reports / "alias").symlink_to(self.home)
+        (reports / "index.md").touch()
+        outputs = proj / "outputs"
+        (outputs / "ReadMe.md").touch()
+        (outputs / "build.log").touch()
+        (outputs / "alias").symlink_to(self.home)
+        result = ag.audit_project_rules(proj)
+        self.assertEqual(result["report_dirs_without_date_topic"], ["2026-11-01", "20260230-impossible", "topic-20261101"])
+        self.assertEqual(result["loose_output_files"], ["build.log"])
+        self.assertEqual(result["issues"], [])
+
     def _lock_mode(self, p: Path, mode: int) -> None:
         orig = stat.S_IMODE(p.lstat().st_mode)
         self._chmod_restore.append((p, orig))

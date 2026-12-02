@@ -4,7 +4,7 @@ description: >-
   Operate the multi-agent Mac workspace set up by orca-multi-agent-blueprint: health check and
   profile sync (deploy.sh, doctor.py), scratch/test folders and reversible TTL cleanup
   (agent-governor), disposable iOS simulators and QEMU VMs (agent-test-device), and quiet Xcode
-  logs / structural search (xcbeautify, ast-grep). Use for workspace cleanup, leftover test
+  logs / structural search (xcbeautify, ast-grep). Use for agent storage inventories, workspace cleanup, leftover test
   devices, "清理工作区 / 清理闲置测试虚拟机", or when a doctor report needs action.
 ---
 
@@ -40,6 +40,35 @@ for filesystem-only cleanup in that wider scope. Repeat the preview flags when a
 Filesystem entries move to same-volume Trash. Read `protected_skips` and `errors`, and keep the returned
 `manifest` path. Preview recovery with `agent-governor restore "<manifest>" --dry-run` and restore with
 `--apply`. Simulator deletion and LaunchServices unregistration are external actions logged in the manifest.
+
+## Disk and naming audits
+
+For whole-disk reviews, identify mounts with `df -kP`. Measure the writable data volume and each
+requested external disk separately with `du -x`. Record permission errors, network volumes and
+read-only runtime mounts as distinct coverage. APFS clones, snapshots and open files can make
+allocated-block totals differ from the space a deletion would release. If `/private/var/folders`
+dominates on a Mac running Chromium automation, also inspect the sibling `X/` directory next to
+`DARWIN_USER_TEMP_DIR`. Chrome code-sign clone bundles can share blocks with the installed app.
+Report the count and observed footprint separately from reclaimable space.
+
+```bash
+agent-governor inventory --json                         # agent homes, Orca, per-user Claude system temp
+agent-governor inventory --root "/path/to/profile/home" --json
+agent-governor inventory --root "$(getconf DARWIN_USER_TEMP_DIR)" --json
+agent-governor audit --json                             # report date/topic names and loose output files
+```
+
+Inventory records allocated blocks by direct child directory and groups loose database and other
+files. Drill into large account homes and migration directories separately. Each run skips symlinks
+and nested filesystems, counts hard-linked files once and reports missing or partial roots.
+Compare with a fresh GC preview for eligible items. Task temp trees may contain active test evidence.
+Check the owning checkout, open files, artifact references and retention needs before retirement.
+Set-aside rollouts, profile merges, database sidecars and their originals may contain different history
+even when session identifiers match.
+
+For naming, inspect Orca display names, chat tab titles and on-disk paths separately. Compare project
+aliases and local AGENTS.md conventions before proposing changes. Use date–topic names for new report
+directories. Check references to historical reports and loose artifacts before moving them.
 
 ## Disposable test devices (`agent-test-device`)
 

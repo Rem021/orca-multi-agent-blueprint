@@ -4,6 +4,8 @@ Notable changes to `orca-multi-agent-blueprint`. Versions follow [Semantic Versi
 
 ## [Unreleased]
 
+- Add a read-only agent storage inventory and report historical report-directory names and loose output files in layout audits.
+
 - Install the selected Orca base skills on new machines and check per-account hooks and skill entry
   points during profile sync and health checks.
 - Recheck Git tracking before moving cleanup candidates, keep workspace-only scans inside their scope,

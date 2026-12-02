@@ -86,6 +86,7 @@ LS_BUNDLE_SUFFIXES = (
     ".app.saved",
 )
 
+REPORT_DIR_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})[-_](.+)")
 FOUR_ZONES = ("docs", "reports", "outputs", "work")
 WORK_TIERS = ("_scratch", "_tests", "retained")
 PIN_MARKERS = (".keep", ".pin", ".pinned", "HOLD", ".hold")
@@ -1319,6 +1320,17 @@ def scan_root_clutter(root_dir: Path) -> list[dict[str, str]]:
     return clutter
 
 
+def has_date_topic(name: str) -> bool:
+    match = REPORT_DIR_RE.fullmatch(name)
+    if not match or not match[2].strip():
+        return False
+    try:
+        datetime.strptime(match[1].replace("-", ""), "%Y%m%d")
+    except ValueError:
+        return False
+    return True
+
+
 def audit_project_rules(
     proj: Path,
     max_lines: int = 40,
@@ -1421,6 +1433,29 @@ def audit_project_rules(
             info["missing_zones"].append(z)
     if info["missing_zones"]:
         issues.append(f"missing_zones ({', '.join(info['missing_zones'])})")
+
+    # Historical report paths can be linked from receipts. Surface them as advice only.
+    for zone in ("reports", "outputs"):
+        directory = proj / zone
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                if zone == "reports":
+                    unusual = sorted(entry.name for entry in entries
+                                     if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+                                     and not has_date_topic(entry.name))
+                    label = "report_dirs_without_date_topic"
+                else:
+                    unusual = sorted(entry.name for entry in entries
+                                     if not entry.name.startswith(".") and entry.is_file(follow_symlinks=False)
+                                     and entry.name.casefold() != "readme.md")
+                    label = "loose_output_files"
+            if unusual:
+                info[label] = unusual
+                smells.append(f"{label} ({len(unusual)}; review existing references before moving)")
+        except OSError as exc:
+            infos.append(f"{zone}_listing_incomplete (errno {exc.errno})")
 
     if (proj / "work").is_dir():
         for tier in WORK_TIERS:
@@ -3369,6 +3404,129 @@ def normalize_family_stem(name: str) -> str:
     return s or name
 
 
+def inventory_root(root: Path, seen_links: set[tuple[int, int]]) -> dict[str, Any]:
+    """Count allocated blocks by direct child directory using metadata only."""
+    buckets: dict[tuple[str, str], int] = defaultdict(int)
+    result = dict(path=str(root), status="ok", allocated_bytes=0, groups=[],
+                  symlinks_skipped=0, mounts_skipped=0, errors=0, error_samples=[])
+
+    def record_error(exc: OSError, group: str) -> None:
+        result["errors"] += 1
+        if len(result["error_samples"]) < 5:
+            result["error_samples"].append({"group": group, "errno": exc.errno})
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_stat = root.lstat()
+        if stat.S_ISLNK(root_stat.st_mode):
+            result.update(status="symlink", symlinks_skipped=1)
+            return result
+        root_fd = os.open(root, flags)
+    except FileNotFoundError:
+        result["status"] = "missing"
+        return result
+    except OSError as exc:
+        record_error(exc, ".")
+        result["status"] = "unreadable"
+        return result
+
+    def visit(fd: int, group: str, device: int) -> None:
+        here = os.fstat(fd)
+        if here.st_dev != device:
+            result["mounts_skipped"] += 1
+            return
+        buckets[("directory", group)] += here.st_blocks * 512
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        result["symlinks_skipped"] += 1
+                    elif st.st_dev != device:
+                        result["mounts_skipped"] += 1
+                    elif stat.S_ISDIR(st.st_mode):
+                        child = os.open(entry.name, flags, dir_fd=fd)
+                        try:
+                            visit(child, entry.name if group == "." else group, device)
+                        finally:
+                            os.close(child)
+                    elif stat.S_ISREG(st.st_mode):
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen_links:
+                                continue
+                            seen_links.add(key)
+                        if group != ".":
+                            bucket = ("directory", group)
+                        elif re.search(r"\.(db|sqlite)(-wal|-shm|-journal)?$", entry.name):
+                            bucket = ("database_files", ".")
+                        else:
+                            bucket = ("other_files", ".")
+                        buckets[bucket] += st.st_blocks * 512
+                except OSError as exc:
+                    record_error(exc, group)
+
+    try:
+        visit(root_fd, ".", os.fstat(root_fd).st_dev)
+    except OSError as exc:
+        record_error(exc, ".")
+    finally:
+        os.close(root_fd)
+    result["groups"] = [
+        {"kind": kind, "name": name, "allocated_bytes": size}
+        for (kind, name), size in sorted(buckets.items(), key=lambda item: (-item[1], item[0]))
+    ]
+    result["allocated_bytes"] = sum(buckets.values())
+    if result["errors"]:
+        result["status"] = "partial"
+    return result
+
+
+def directory_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
+def run_inventory(args: argparse.Namespace) -> dict[str, Any]:
+    home = Path.home()
+    roots = [home / name for name in (
+        ".codex", ".claude", ".gemini", ".agents", ".orca", ".agent-browser",
+        "Library/Application Support/orca", "Library/Application Support/Codex",
+        "Library/Application Support/Claude", "Library/Application Support/Antigravity",
+        "Library/Application Support/Codex Storage", "Library/Caches/orca-updater",
+        "Library/Caches/Codex", "Library/Caches/com.stablyai.orca", "Library/Caches/com.google.antigravity",
+        ".local/share/claude", ".cache/codex-runtimes",
+    )]
+    roots.append(Path("/private/tmp") / f"claude-{os.getuid()}")
+    if args.root:
+        # Resolve ancestors (including macOS /tmp) while preserving final symlinks.
+        roots = []
+        root_ids = set()
+        ancestor_ids = set()
+        for value in args.root:
+            path = Path(value).expanduser().absolute()
+            path = path.parent.resolve() / path.name if path.name not in {"", ".."} else path.resolve()
+            identity = directory_identity(path)
+            parents = {directory_identity(parent) for parent in path.parents} - {None}
+            # APFS can resolve distinct spellings to the same directory.
+            if (identity in root_ids or identity in ancestor_ids or parents & root_ids or
+                    any(other == path or other in path.parents or path in other.parents for other in roots)):
+                raise ValueError("inventory roots must be disjoint; drill into a child in a separate run")
+            roots.append(path)
+            if identity is not None:
+                root_ids.add(identity)
+            ancestor_ids.update(parents)
+    seen_links: set[tuple[int, int]] = set()
+    rows = [inventory_root(root, seen_links) for root in roots]
+    incomplete = any(row["status"] in {"partial", "unreadable"} or
+                     (args.root and row["status"] != "ok") for row in rows)
+    return {"mode": "read-only", "observed_at": datetime.now(timezone.utc).isoformat(),
+            "incomplete": incomplete, "roots": rows}
+
+
 def run_triage(args: argparse.Namespace) -> dict[str, Any]:
     home = Path(args.home).expanduser().resolve() if getattr(args, "home", None) else Path.home()
     projects_root = resolve_projects_root(args.root, home=home)
@@ -3843,6 +4001,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"agent-governor {VERSION}")
     sub = p.add_subparsers(dest="cmd")
 
+    pi = sub.add_parser("inventory", help="Measure allocated space in agent homes and task temp directories")
+    pi.add_argument("--root", action="append", help="Inspect this directory instead; repeat for disjoint roots")
+    pi.add_argument("--json", action="store_true", help="Output all groups and scan coverage")
+
     # audit
     pa = sub.add_parser("audit", help="Read-only audit of context budgets, 4-zone norms, pointers & root clutter")
     pa.add_argument("--root", default=None, help="Projects root or single project path")
@@ -3973,6 +4135,20 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+
+    if args.cmd == "inventory":
+        rep = run_inventory(args)
+        if args.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            for row in rep["roots"]:
+                print(f"{row['path']}  {format_bytes(row['allocated_bytes'])}  [{row['status']}]"
+                      f"  links skipped={row['symlinks_skipped']}  mounts skipped={row['mounts_skipped']}"
+                      f"  errors={row['errors']}")
+                for group in row["groups"][:8]:
+                    label = group["name"] if group["kind"] == "directory" else group["kind"]
+                    print(f"    {format_bytes(group['allocated_bytes']):>10}  {label}")
+        return 1 if rep["incomplete"] else 0
 
     if args.cmd == "audit":
         rep = run_audit(args)
