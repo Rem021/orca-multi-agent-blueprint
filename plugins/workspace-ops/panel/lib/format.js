@@ -153,8 +153,6 @@ const CATEGORY_ZH = {
   orca_chat_scratch: 'Orca 缓存',
   antigravity_scratch: 'AGY 缓存',
   antigravity_log: 'AGY 日志',
-  core_simulator_tmp: '模拟器 /var/tmp',
-  agent_updater_backup: 'CLI 更新残留',
   other: '其他'
 }
 
@@ -175,8 +173,6 @@ const CATEGORY_EN = {
   orca_chat_scratch: 'Orca cache',
   antigravity_scratch: 'AGY cache',
   antigravity_log: 'AGY logs',
-  core_simulator_tmp: 'Simulator /var/tmp',
-  agent_updater_backup: 'CLI updater backup',
   other: 'Other'
 }
 

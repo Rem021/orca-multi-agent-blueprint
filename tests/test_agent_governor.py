@@ -1946,7 +1946,7 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertEqual(scanned, [])
         self.assertFalse(any(item["category"] == "core_simulator_tmp" for item in report["candidates"]))
 
-    def test_antigravity_config_backups_and_cli_updater_old_binaries(self) -> None:
+    def test_antigravity_excess_config_backups_pruned(self) -> None:
         acp = self.home / "Library/Application Support/orca/antigravity-chat/antigravity-acp"
         acp.mkdir(parents=True)
         now = time.time()
@@ -1955,72 +1955,13 @@ class AgentGovernorTests(unittest.TestCase):
             p.write_text("bak", encoding="utf-8")
             os.utime(p, (now - age_h * 3600, now - age_h * 3600))
 
-        local_bin = self.home / ".local/bin"
-        local_bin.mkdir(parents=True)
-        live_agy = local_bin / "agy"
-        live_agy.write_text("#!/bin/sh\n", encoding="utf-8")
-        live_agy.chmod(0o755)
-        old_agy = local_bin / "agy.1796247817472707000.old"
-        old_agy.write_bytes(b"0" * 4096)
-        # No sibling live `codex` binary -> must not sweep
-        orphan_codex = local_bin / "codex.1796247817472707000.old"
-        orphan_codex.write_bytes(b"0" * 1024)
-
-        # Fresh updater backup (< 24h) is skipped; Antigravity excess config backups are still caught
-        fresh_cands = ag.scan_agent_home_ephemerals(
+        cands = ag.scan_agent_home_ephemerals(
             home=self.home, now_ts=now, tmp_ttl_h=24.0, cache_ttl_h=168.0, keep_backups=1, proc_cmds=[]
         )
-        self.assertEqual([c.path.name for c in fresh_cands if c.category == "agent_updater_backup"], [])
-
-        # After 36h, stale agy backup is swept while orphan codex backup without sibling live binary is skipped
-        cands = ag.scan_agent_home_ephemerals(
-            home=self.home, now_ts=now + 36 * 3600, tmp_ttl_h=24.0, cache_ttl_h=168.0, keep_backups=1, proc_cmds=[]
+        self.assertEqual(
+            sorted(c.path.name for c in cands if c.category == "excess_config_backup"),
+            ["GEMINI.md.bak-20261120", "GEMINI.md.bak-20261121"],
         )
-        by_cat: dict[str, list[str]] = {}
-        for c in cands:
-            by_cat.setdefault(c.category, []).append(c.path.name)
-        self.assertEqual(sorted(by_cat.get("excess_config_backup", [])), ["GEMINI.md.bak-20261120", "GEMINI.md.bak-20261121"])
-        self.assertEqual(by_cat.get("agent_updater_backup"), ["agy.1796247817472707000.old"])
-
-    def test_unmanaged_ephemeral_simulators_advisory_without_broad_flag(self) -> None:
-        udid = "6EDA1E6A-A790-4456-A3CC-26E86082FFA9"
-        sim_data = self.home / "Library/Developer/CoreSimulator/Devices" / udid / "data"
-        sim_data.mkdir(parents=True)
-        (sim_data / "state.bin").write_bytes(b"x" * 1024)
-        future_now = time.time() + 120 * 3600
-        payload = json.dumps({
-            "devices": {
-                "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
-                    {"udid": udid, "name": "Phayen 商店截图 agent-tmp", "state": "Shutdown", "dataPath": str(sim_data)}
-                ]
-            }
-        })
-        with mock.patch.object(ag.Path, "is_file", return_value=True), mock.patch.object(
-            ag.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=payload, stderr="")
-        ):
-            unmanaged: list[dict[str, object]] = []
-            reapable = ag.scan_ephemeral_simulators(
-                now_ts=future_now,
-                sim_ttl_h=72.0,
-                protected_udids=set(),
-                proc_cmds=[],
-                home=self.home,
-                broad_names=False,
-                unmanaged_out=unmanaged,
-            )
-            self.assertEqual(reapable, [])
-            self.assertEqual(len(unmanaged), 1)
-            self.assertEqual(unmanaged[0]["udid"], udid)
-
-            broad = ag.scan_ephemeral_simulators(
-                now_ts=future_now,
-                sim_ttl_h=72.0,
-                protected_udids=set(),
-                proc_cmds=[],
-                home=self.home,
-                broad_names=True,
-            )
-            self.assertEqual(len(broad), 1)
 
     def test_audit_detects_claude_worktree_leaks_off_main_worktree_anomalies_and_orphan_claude_projects(self) -> None:
         proj = self._make_git_project("AppMain", commit_initial=True)
