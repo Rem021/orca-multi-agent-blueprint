@@ -34,8 +34,7 @@ agent-governor gc --workspace-only --apply --json         # apply that scope and
 ```
 
 Pass `--root <project>` to inspect one project and its nested repositories. Omit `--workspace-only` to
-include home caches, Antigravity config backups, stale CLI updater backups (`~/.local/bin/*.old`),
-orphaned `/var/tmp/com.apple.CoreSimulator.SimDevice.*` dirs, simulators and LaunchServices. Use both
+include home caches, Antigravity config backups, stale CLI updater backups, simulators and LaunchServices. Use both
 `--skip-simulators --skip-launchservices` for filesystem-only cleanup in that wider scope. Repeat the
 preview flags when applying.
 
@@ -45,35 +44,24 @@ Filesystem entries move to same-volume Trash. Read `protected_skips` and `errors
 
 ## Disk and naming audits
 
-For whole-disk reviews, identify mounts with `df -kP`. Measure the writable data volume and each
-requested external disk separately with `du -x`. Record permission errors, network volumes and
-read-only runtime mounts as distinct coverage. APFS clones, snapshots and open files can make
-allocated-block totals differ from the space a deletion would release. If `/private/var/folders`
-dominates on a Mac running Chromium automation, also inspect the sibling `X/` directory next to
-`DARWIN_USER_TEMP_DIR`. Chrome code-sign clone bundles can share blocks with the installed app.
-Report the count and observed footprint separately from reclaimable space.
+Use `df -kP` for free space and `du -x` per requested volume. Record access errors.
+APFS clones, including Chrome signature clones, can share blocks. Directory totals measure
+allocated blocks; moving files to same-volume Trash preserves them until emptied.
 
 ```bash
-agent-governor inventory --json                         # agent homes, Orca, per-user Claude system temp
+agent-governor inventory --json                         # agent homes and Claude task temp
 agent-governor inventory --root "/path/to/profile/home" --json
-agent-governor inventory --root "$(getconf DARWIN_USER_TEMP_DIR)" --json
-agent-governor audit --json                             # report date/topic names and loose output files
+agent-governor audit --json                             # layout details, including historical names
 ```
 
-Inventory records allocated blocks by direct child directory and groups loose database and other
-files. Drill into large account homes and migration directories separately. Each run skips symlinks
-and nested filesystems, counts hard-linked files once and reports missing or partial roots.
-Compare with a fresh GC preview for eligible items. Task temp trees may contain active test evidence.
-Check the owning checkout, open files, artifact references and retention needs before retirement.
-Set-aside rollouts, profile merges, database sidecars and their originals may contain different history
-even when session identifiers match.
+Check coverage before interpreting sizes. Inventory skips symlinks and nested filesystems and
+counts hard-linked files once per run. For system simulator temp, inspect `/private/var/tmp`
+on demand; a device may live in a custom device set. For migration copies, matching session IDs
+alone cannot establish matching content. Check references before moving historical output paths.
+For chat naming, verify the display name, project alias and title ownership independently.
 
-For naming, inspect Orca display names, chat tab titles and on-disk paths separately. Compare project
-aliases and local AGENTS.md conventions before proposing changes. Use date–topic names for new report
-directories. Check references to historical reports and loose artifacts before moving them.
-`agent-governor audit --json` also flags main checkouts left off `main`/`master` or dirty, leaked
-`.claude/worktrees/` subagent checkouts, standalone clones or double-nested paths inside `Worktrees/`,
-and orphan `~/.claude/projects/` folders pointing to deleted worktrees.
+At handoff, record the location of unique evidence and any pending acceptance check in the
+existing task or PR when applicable. Scratch leases already identify the project, owner and task.
 
 ## Disposable test devices (`agent-test-device`)
 
@@ -92,8 +80,7 @@ Match it to its creation record and confirm no active owner or lease first; list
   `agent-governor gc --json`, and verify each UDID against `creation_receipt` (written after `simctl create`
   returns its UDID). Receipt-less legacy devices can be inventoried with
   `gc --broad-simulator-names --dry-run --json`. This flag also admits name-only
-  matches when applied. Applying the full GC also processes its other candidates (including orphaned
-  `/var/tmp/com.apple.CoreSimulator.SimDevice.<UDID>` folders for deleted simulators, moved to Trash). It
+  matches when applied. Applying the full GC also processes its other candidates. It
   reserves each simulator, rechecks shutdown state, owner and idle time, then deletes eligible devices.
   Device data cannot be restored from the Trash manifest.
 - **QEMU**: match the QMP socket and runtime folder to the launch record → stop through QMP → confirm the

@@ -50,6 +50,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import stat
 import subprocess
@@ -111,9 +112,6 @@ BACKUP_FILE_PATTERNS = (
     ),
 )
 
-CORE_SIM_TMP_RE = re.compile(
-    r"^com\.apple\.CoreSimulator\.SimDevice\.([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$"
-)
 AGENT_UPDATER_BACKUP_RE = re.compile(r"^(agy|claude|codex)\.[0-9]{10,}\.old$")
 
 EPHEMERAL_SIM_RE = re.compile(
@@ -1439,7 +1437,7 @@ def audit_project_rules(
     if info["missing_zones"]:
         issues.append(f"missing_zones ({', '.join(info['missing_zones'])})")
 
-    # Historical report paths can be linked from receipts. Surface them as advice only.
+    # Preserve historical paths in the detailed inventory; existing references can depend on them.
     for zone in ("reports", "outputs"):
         directory = proj / zone
         if directory.is_symlink() or not directory.is_dir():
@@ -1458,7 +1456,6 @@ def audit_project_rules(
                     label = "loose_output_files"
             if unusual:
                 info[label] = unusual
-                smells.append(f"{label} ({len(unusual)}; review existing references before moving)")
         except OSError as exc:
             infos.append(f"{zone}_listing_incomplete (errno {exc.errno})")
 
@@ -1514,35 +1511,24 @@ def audit_project_rules(
     # Main project checkouts under Projects/ should stay on a clean default branch
     if info["is_git"] and (proj / ".git").is_dir():
         try:
-            rb = subprocess.run(
-                ["git", "-C", str(proj), "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=5,
+            status = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(proj), "status", "--porcelain=v2",
+                 "--branch", "--no-ahead-behind"],
+                capture_output=True, text=True, errors="replace", timeout=5,
             )
-            if rb.returncode == 0:
-                branch = rb.stdout.strip()
-                info["git_branch"] = branch
-                if branch and branch not in ("main", "master", "HEAD"):
-                    smells.append(f"main_checkout_off_default_branch ({branch}; keep main checkouts on main/master)")
-        except Exception:
-            pass
-        try:
-            rs = subprocess.run(
-                ["git", "-C", str(proj), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if rs.returncode == 0:
-                dirty_lines = [line for line in rs.stdout.splitlines() if line.strip()]
-                info["git_dirty_count"] = len(dirty_lines)
-                if dirty_lines:
-                    smells.append(
-                        f"main_checkout_dirty ({len(dirty_lines)} uncommitted path(s); develop in an isolated worktree)"
-                    )
-        except Exception:
-            pass
+            if status.returncode == 0:
+                records = status.stdout.splitlines()
+                for line in records:
+                    if line.startswith("# branch.head "):
+                        branch = line[len("# branch.head "):]
+                        info["git_branch"] = "HEAD" if branch == "(detached)" else branch
+                        break
+                dirty_count = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in records)
+                info["git_dirty_count"] = dirty_count
+                if dirty_count:
+                    smells.append(f"main_checkout_dirty ({dirty_count} uncommitted path(s); develop in an isolated worktree)")
+        except (OSError, subprocess.TimeoutExpired):
+            infos.append("git_status_unavailable")
 
     return info
 
@@ -1689,10 +1675,11 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             if leaked:
                 worktree_claude_leaks.append({"worktree": rel_label, "path": str(wt_claude_dir), "count": len(leaked), "entries": leaked})
 
-    # 5b. Orphan `~/.claude/projects/*` session folders whose recorded worktree cwd no longer exists
+    # Optional transcript sample. An unavailable cwd describes one record, not the entire folder.
     orphan_claude_projects: list[dict[str, str]] = []
     claude_projects_dir = home / ".claude/projects"
-    if claude_projects_dir.is_dir() and not claude_projects_dir.is_symlink():
+    sample_cwds = getattr(args, "sample_session_cwds", False)
+    if sample_cwds and not claude_projects_dir.is_symlink() and claude_projects_dir.is_dir():
         try:
             proj_dirs = sorted(claude_projects_dir.iterdir())
         except OSError:
@@ -1711,14 +1698,14 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
                 jsonl_files = []
             for jf in jsonl_files:
                 try:
-                    with jf.open("r", encoding="utf-8", errors="ignore") as fh:
-                        for _ in range(20):
-                            line = fh.readline()
-                            if not line:
-                                break
-                            if '"cwd"' not in line:
+                    with jf.open("rb") as fh:
+                        for line in fh.read(65536).splitlines()[:20]:
+                            if b'"cwd"' not in line:
                                 continue
-                            obj = json.loads(line)
+                            try:
+                                obj = json.loads(line)
+                            except ValueError:
+                                continue
                             if isinstance(obj, dict) and isinstance(obj.get("cwd"), str) and obj["cwd"].startswith("/"):
                                 recorded_cwd = obj["cwd"]
                                 break
@@ -1791,16 +1778,6 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         names = ", ".join(c["name"] for c in wtr["clutter"])
         attention.append(f"[worktree:{wtr['worktree']}] root clutter ({names})")
 
-    if standalone_worktree_clones:
-        advice.append(
-            f"Standalone Git clone(s) inside Worktrees/ ({len(standalone_worktree_clones)}: "
-            f"{', '.join(standalone_worktree_clones[:4])}); main clones belong under AI/Projects/."
-        )
-    if double_nested_worktrees:
-        advice.append(
-            f"Double-nested worktree path(s) ({len(double_nested_worktrees)}: "
-            f"{', '.join(double_nested_worktrees[:4])}); flatten repeated project folders when retiring."
-        )
     for leak in worktree_claude_leaks:
         advice.append(
             f"[worktree:{leak['worktree']}] leaked .claude/worktrees/ ({leak['count']} subagent checkout(s)); "
@@ -1809,8 +1786,8 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     if orphan_claude_projects:
         sample = ", ".join(x["dir"] for x in orphan_claude_projects[:3])
         advice.append(
-            f"{len(orphan_claude_projects)} orphan ~/.claude/projects/ folder(s) point to deleted worktrees "
-            f"({sample}); review transcripts before archiving or pruning."
+            f"{len(orphan_claude_projects)} sampled session folder(s) contain an unavailable recorded cwd "
+            f"({sample}); other sessions in each folder may still be active."
         )
 
     unshielded_build_roots = ensure_build_spotlight_shields(home=home, projects_root=projects_root, apply=False)
@@ -1844,7 +1821,8 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             "double_nested": double_nested_worktrees,
             "leaked_claude_worktrees": worktree_claude_leaks,
         },
-        "orphan_claude_projects": orphan_claude_projects,
+        "session_cwds_sampled": sample_cwds,
+        "orphan_claude_projects": orphan_claude_projects,  # legacy key for sampled missing paths
         "summary": {
             "healthy": len(attention) == 0,
             "attention_count": len(attention),
@@ -2601,99 +2579,6 @@ def scan_agent_home_ephemerals(
     return candidates
 
 
-def _is_real_user_home(home: Path) -> bool:
-    try:
-        import pwd
-
-        return home.resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    except Exception:
-        return False
-
-
-def scan_orphan_simulator_tmp_dirs(
-    home: Path,
-    now_ts: float,
-    ttl_h: float,
-    protected_udids: set[str],
-    proc_cmds: list[str],
-    var_tmp: Path | None = None,
-) -> list[GCCandidate]:
-    """Orphaned `/var/tmp/com.apple.CoreSimulator.SimDevice.<UDID>` folders left behind after simulator deletion."""
-    if var_tmp is None:
-        if sys.platform != "darwin" or not _is_real_user_home(home):
-            return []
-        var_tmp = Path("/var/tmp")
-    if not var_tmp.is_dir() or var_tmp.is_symlink():
-        return []
-    if not Path("/usr/bin/xcrun").is_file():
-        return []
-    try:
-        r = subprocess.run(
-            ["/usr/bin/xcrun", "simctl", "list", "devices", "-j"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if r.returncode != 0 or not r.stdout:
-            return []
-        data = json.loads(r.stdout)
-        devices_map = data.get("devices")
-        if not isinstance(devices_map, dict):
-            return []
-    except Exception:
-        return []
-
-    live_udids: set[str] = set()
-    for devices in devices_map.values():
-        if not isinstance(devices, list):
-            continue
-        for dev in devices:
-            if isinstance(dev, dict) and dev.get("udid"):
-                live_udids.add(str(dev["udid"]).upper())
-
-    my_uid = os.getuid()
-    cands: list[GCCandidate] = []
-    try:
-        children = sorted(var_tmp.iterdir())
-    except OSError:
-        return []
-    for item in children:
-        m = CORE_SIM_TMP_RE.fullmatch(item.name)
-        if not m:
-            continue
-        udid = m.group(1).upper()
-        if udid in live_udids or udid in protected_udids:
-            continue
-        try:
-            ist = item.lstat()
-        except OSError:
-            continue
-        if stat.S_ISLNK(ist.st_mode) or not stat.S_ISDIR(ist.st_mode) or ist.st_uid != my_uid:
-            continue
-        if path_used_by_processes(item, proc_cmds) or any(udid.lower() in c.lower() for c in proc_cmds):
-            continue
-        ti = inspect_tree(item)
-        if ti.had_error or ti.has_mount_or_xdev or ti.has_nested_pin or ti.has_nested_git:
-            continue
-        age_h = max(0.0, (now_ts - ti.latest_activity) / 3600.0)
-        if age_h < ttl_h:
-            continue
-        idle_txt = f"{age_h:.1f}h >= {ttl_h:.0f}h" if ttl_h < 48 else f"{age_h / 24.0:.1f}d"
-        cands.append(
-            GCCandidate(
-                category="core_simulator_tmp",
-                path=item,
-                size_bytes=ti.total_bytes,
-                age_hours=round(age_h, 1),
-                reason=f"orphaned CoreSimulator /var/tmp dir (deleted UDID) idle {idle_txt}",
-                scan_dev=int(ist.st_dev),
-                scan_ino=int(ist.st_ino),
-                scan_latest_activity=ti.latest_activity,
-            )
-        )
-    return cands
-
-
 def scan_ephemeral_simulators(
     now_ts: float,
     sim_ttl_h: float,
@@ -3442,7 +3327,6 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
 
         xcode_cands: list[GCCandidate] = []
         home_cands: list[GCCandidate] = []
-        sim_tmp_cands: list[GCCandidate] = []
         sim_cands: list[dict[str, Any]] = []
         unmanaged_sims: list[dict[str, Any]] = []
         shield_actions: list[dict[str, str]] = []
@@ -3503,13 +3387,6 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                         broad_names=broad_sims,
                         unmanaged_out=unmanaged_sims if not broad_sims else None,
                     )
-                    sim_tmp_cands = scan_orphan_simulator_tmp_dirs(
-                        home=home,
-                        now_ts=now_ts,
-                        ttl_h=max(ttl["tmp"], ttl["min_idle"]),
-                        protected_udids=protected_udids,
-                        proc_cmds=proc_cmds,
-                    )
 
         trash_root = Path(args.trash_dir).expanduser().resolve() if getattr(args, "trash_dir", None) else None
         stager = TrashStager(
@@ -3520,7 +3397,7 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         # Gate 01 Open-FD (`lsof`) + Gate 05 Same-Volume Atomic Trash
-        raw_fs_cands = work_cands + xcode_cands + home_cands + sim_tmp_cands
+        raw_fs_cands = work_cands + xcode_cands + home_cands
         busy_paths = find_lsof_busy_paths([c.path for c in raw_fs_cands] + [Path(s["data_path"]) for s in sim_cands])
         idle_sims = []
         for sim in sim_cands:
@@ -3728,7 +3605,15 @@ def inventory_root(root: Path, seen_links: set[tuple[int, int]]) -> dict[str, An
         result["status"] = "unreadable"
         return result
 
-    def visit(fd: int, group: str, device: int) -> None:
+    # Limit open parent directories and scandir iterators irrespective of tree depth.
+    # Deeper subtrees resume from the pinned root after the current batch closes.
+    soft_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    # Each level uses two descriptors. Reserve room for the caller and the pinned root.
+    batch_depth = 32 if soft_limit == resource.RLIM_INFINITY else max(1, min(32, (soft_limit - 16) // 2))
+    pending: list[tuple[tuple[str, int], ...]] = [()]
+
+    def visit(fd: int, parts: tuple[tuple[str, int], ...], remaining: int) -> None:
+        group = parts[0][0] if parts else "."
         here = os.fstat(fd)
         if here.st_dev != device:
             result["mounts_skipped"] += 1
@@ -3743,9 +3628,13 @@ def inventory_root(root: Path, seen_links: set[tuple[int, int]]) -> dict[str, An
                     elif st.st_dev != device:
                         result["mounts_skipped"] += 1
                     elif stat.S_ISDIR(st.st_mode):
+                        path = (*parts, (entry.name, st.st_ino))
+                        if remaining == 1:
+                            pending.append(path)
+                            continue
                         child = os.open(entry.name, flags, dir_fd=fd)
                         try:
-                            visit(child, entry.name if group == "." else group, device)
+                            visit(child, path, remaining - 1)
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(st.st_mode):
@@ -3765,7 +3654,27 @@ def inventory_root(root: Path, seen_links: set[tuple[int, int]]) -> dict[str, An
                     record_error(exc, group)
 
     try:
-        visit(root_fd, ".", os.fstat(root_fd).st_dev)
+        device = os.fstat(root_fd).st_dev
+        while pending:
+            parts = pending.pop()
+            fd = os.dup(root_fd)
+            try:
+                for name, inode in parts:
+                    child = os.open(name, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                    current = os.fstat(fd)
+                    if current.st_dev != device:
+                        result["mounts_skipped"] += 1
+                        break
+                    if current.st_ino != inode:
+                        raise OSError(errno.ESTALE, "directory replaced during inventory")
+                else:
+                    visit(fd, parts, remaining=batch_depth)
+            except OSError as exc:
+                record_error(exc, parts[0][0] if parts else ".")
+            finally:
+                os.close(fd)
     except OSError as exc:
         record_error(exc, ".")
     finally:
@@ -4319,6 +4228,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--max-global-bytes", type=int, default=4500)
     pa.add_argument("--max-project-lines", type=int, default=40)
     pa.add_argument("--max-project-bytes", type=int, default=3000)
+    pa.add_argument("--sample-session-cwds", action="store_true", help="Inspect bounded transcript headers for missing recorded paths")
     pa.add_argument("--strict", action="store_true", help="Exit 1 on attention items")
     pa.add_argument("--json", action="store_true", help="Output JSON report")
 

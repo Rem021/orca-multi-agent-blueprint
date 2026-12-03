@@ -4,12 +4,12 @@ Notable changes to `orca-multi-agent-blueprint`. Versions follow [Semantic Versi
 
 ## [Unreleased]
 
-- Sweep orphaned `/var/tmp/com.apple.CoreSimulator.SimDevice.*` folders, stale CLI updater `.old` binaries,
+- Sweep stale CLI updater `.old` binaries
   and excess Antigravity config backups in `agent-governor gc`; surface receipt-less `agent-tmp` simulators
-  as `unmanaged_ephemeral_simulators`, audit leaked `.claude/worktrees/`, off-main/dirty main checkouts,
-  worktree layout anomalies, and orphan `~/.claude/projects/` folders; report low NAS free space and broken
+  as `unmanaged_ephemeral_simulators`, audit leaked `.claude/worktrees/`, dirty main checkouts,
+  and make session path sampling opt-in; report low NAS free space and broken
   third-party LaunchAgent paths in `doctor.py`.
-- Add a read-only agent storage inventory and report historical report-directory names and loose output files in layout audits.
+- Add a read-only agent storage inventory and report historical names and loose output files in audit details. System simulator temp folders are inventory-only.
 
 - Install the selected Orca base skills on new machines and check per-account hooks and skill entry
   points during profile sync and health checks.
