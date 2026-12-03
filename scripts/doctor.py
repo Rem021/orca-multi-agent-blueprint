@@ -568,14 +568,22 @@ def check_backup_health():
     return {'status': 'ok', 'jobs': jobs, 'attention': attention}
 
 
+NAS_LOW_FREE_BYTES = 20 * 1024**3
+NAS_HIGH_USED_PCT = 98.0
+NAS_HIGH_USED_FREE_CEILING = 100 * 1024**3
+
+
 def check_nas():
-    """Restic targets a NAS share in most setups; an unmounted share makes every run skip quietly."""
+    """Restic targets a NAS share in most setups; an unmounted or nearly full share breaks backups."""
     cfg = _read_env_file(Path.home() / '.orca/backup-config.env')
     match = cfg.get('BACKUP_NAS_SMB_MATCH', '')
     if not match:
         return {'status': 'ok', 'configured': False}
     spec = match.split(' on ')[0].strip()
     host = spec.split('@')[-1].lstrip('/').split('/')[0]
+    mount_point = cfg.get('BACKUP_NAS_MOUNT', '').strip()
+    if not mount_point and ' on ' in match:
+        mount_point = match.split(' on ', 1)[1].split(' (', 1)[0].strip()
     try:
         mounts = subprocess.run(['/sbin/mount'], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
@@ -587,6 +595,7 @@ def check_nas():
     except (OSError, subprocess.SubprocessError):
         saved = False
     attention = []
+    space = {}
     if not mounted:
         hint = ('macOS has a saved credential, so the jobs remount it once the NAS is reachable '
                 '(same network or VPN)' if saved else
@@ -594,8 +603,31 @@ def check_nas():
                 f'NAS network, open Finder > Go > Connect to Server, enter smb:{spec} and tick '
                 '"Remember this password in my keychain"')
         attention.append(f'NAS share smb:{spec} is not mounted; Restic backups skip until it is. {hint}.')
+    elif mount_point and Path(mount_point).is_dir():
+        try:
+            st = os.statvfs(mount_point)
+            total_bytes = st.f_frsize * st.f_blocks
+            free_bytes = st.f_frsize * st.f_bavail
+            if total_bytes > 0:
+                used_pct = round((1.0 - free_bytes / total_bytes) * 100.0, 1)
+                space = {
+                    'mount_point': mount_point,
+                    'free_bytes': free_bytes,
+                    'total_bytes': total_bytes,
+                    'used_pct': used_pct,
+                }
+                if free_bytes < NAS_LOW_FREE_BYTES or (
+                    used_pct >= NAS_HIGH_USED_PCT and free_bytes < NAS_HIGH_USED_FREE_CEILING
+                ):
+                    attention.append(
+                        f'NAS mount {mount_point} is critically low on free space '
+                        f'({free_bytes / (1024**3):.1f} GiB free, {used_pct:.1f}% used); '
+                        'Restic backups will fail until space is freed.'
+                    )
+        except OSError:
+            pass
     return {'status': 'ok', 'configured': True, 'share': f'smb:{spec}', 'mounted': mounted,
-            'saved_credential': saved, 'attention': attention}
+            'saved_credential': saved, **space, 'attention': attention}
 
 
 def check_host_tag():
@@ -869,6 +901,32 @@ def check_job_python():
     return {'status': 'ok', 'python3': py, 'usable': usable, 'attention': attention}
 
 
+def _missing_launchagent_paths(plist_path):
+    """Return missing absolute executable or user-local path arguments declared by a LaunchAgent plist."""
+    missing = []
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return missing
+    if not isinstance(data, dict):
+        return missing
+    args = data.get('ProgramArguments')
+    if not isinstance(args, list):
+        args = []
+    prog = data.get('Program') or (args[0] if args else None)
+    if isinstance(prog, str) and prog.startswith('/') and not Path(prog).exists():
+        missing.append(prog)
+    home_prefix = str(Path.home()) + '/'
+    for arg in args[1:]:
+        if not isinstance(arg, str) or not arg.startswith('/'):
+            continue
+        if not (arg.startswith('/Users/') or arg.startswith(home_prefix)):
+            continue
+        if not Path(arg).exists():
+            missing.append(arg)
+    return missing
+
+
 def check_third_party_agents():
     """LaunchAgents that are not part of this blueprint and what launchd will do with them."""
     try:
@@ -878,19 +936,27 @@ def check_third_party_agents():
     uid = os.getuid()
     disabled = launchd_disabled_labels(uid)
     groups = {'running': [], 'held': [], 'starts_at_next_login': []}
-    for label, _ in third_party_agents(Path.home() / 'Library/LaunchAgents'):
+    broken_paths = []
+    for label, plist_path in third_party_agents(Path.home() / 'Library/LaunchAgents'):
         if label in disabled:
             groups['held'].append(label)
         elif launchd_loaded(label):
             groups['running'].append(label)
+            for mp in _missing_launchagent_paths(plist_path):
+                broken_paths.append(f'{label} ({mp})')
         else:
             groups['starts_at_next_login'].append(label)
+            for mp in _missing_launchagent_paths(plist_path):
+                broken_paths.append(f'{label} ({mp})')
     advice = []
     if groups['starts_at_next_login']:
         advice.append('Not running now but launchd starts them at the next login: '
                       f'{", ".join(groups["starts_at_next_login"])}. Hold the ones you do not want with '
                       './deploy.sh --hold-agents <label,label>.')
-    return {'status': 'ok', **groups, 'advice': advice}
+    if broken_paths:
+        advice.append('Third-party LaunchAgent(s) reference missing files: '
+                      f'{"; ".join(broken_paths)}.')
+    return {'status': 'ok', **groups, 'broken_paths': broken_paths, 'advice': advice}
 
 
 def summarize(result):

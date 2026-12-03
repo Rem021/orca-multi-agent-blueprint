@@ -983,5 +983,58 @@ class TestRulesHygieneAndClaudeProfiles(DoctorCase):
         self.assertEqual(good["claude_non_pointer_profiles"], [])
 
 
+class TestNasSpaceAndBrokenLaunchAgents(DoctorCase):
+    def test_mounted_nas_critically_low_space_raises_attention(self):
+        nas_dir = self.home / "nas-mount"
+        nas_dir.mkdir()
+        match = f"//user@nas.invalid/Data on {nas_dir} (smbfs,"
+        self.write_backup_config(BACKUP_NAS_SMB_MATCH=match, BACKUP_NAS_MOUNT=str(nas_dir))
+
+        low_vfs = mock.Mock(f_frsize=4096, f_blocks=(14 * 1024**4) // 4096, f_bavail=(6 * 1024**3) // 4096)
+        ok_vfs = mock.Mock(f_frsize=4096, f_blocks=(14 * 1024**4) // 4096, f_bavail=(500 * 1024**3) // 4096)
+
+        def fake_run(cmd, *a, **kw):
+            if cmd == ['/sbin/mount']:
+                return doctor.subprocess.CompletedProcess(cmd, 0, stdout=match + " nodev)\n", stderr="")
+            return doctor.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(doctor.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(doctor.os, "statvfs", return_value=low_vfs):
+                low = doctor.check_nas()
+            self.assertTrue(low["mounted"])
+            self.assertEqual(len(low["attention"]), 1)
+            self.assertIn("critically low on free space", low["attention"][0])
+
+            with mock.patch.object(doctor.os, "statvfs", return_value=ok_vfs):
+                ok = doctor.check_nas()
+            self.assertEqual(ok["attention"], [])
+
+    def test_third_party_launchagent_missing_path_reported_in_advice(self):
+        la_dir = self.home / "Library/LaunchAgents"
+        la_dir.mkdir(parents=True, exist_ok=True)
+        live_bin = self.home / "fake-daemon"
+        live_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        missing_cfg = self.home / "Library/Application Support/OldApp/config.json"
+        plist = la_dir / "com.example.stale-ota.plist"
+        plist.write_bytes(doctor.plistlib.dumps({
+            "Label": "com.example.stale-ota",
+            "ProgramArguments": [str(live_bin), "--config", str(missing_cfg)],
+        }))
+        with mock.patch.object(doctor, "launchd_loaded", return_value=True), mock.patch(
+            "migrate.launchd_disabled_labels", return_value=set()
+        ):
+            res = doctor.check_third_party_agents()
+        self.assertEqual(len(res["broken_paths"]), 1)
+        self.assertIn("com.example.stale-ota", res["broken_paths"][0])
+        self.assertTrue(any("missing files" in a for a in res["advice"]))
+
+        # Held agents are intentionally paused and should not emit active missing-path advice
+        with mock.patch.object(doctor, "launchd_loaded", return_value=False), mock.patch(
+            "migrate.launchd_disabled_labels", return_value={"com.example.stale-ota"}
+        ):
+            held = doctor.check_third_party_agents()
+        self.assertEqual(held["broken_paths"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

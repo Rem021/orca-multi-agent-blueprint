@@ -1857,6 +1857,200 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertTrue(any("untracked_AGENTS.md" in x for x in rep_untracked["infos"]))
         self.assertTrue(any("redundant_GEMINI.md_pointer" in x for x in rep_untracked["smells"]))
 
+    def test_orphan_simulator_tmp_dirs_swept_and_live_or_protected_kept(self) -> None:
+        var_tmp = self.root / "var_tmp"
+        var_tmp.mkdir()
+        dead_udid = "11111111-2222-3333-4444-555555555555"
+        live_udid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        prot_udid = "99999999-8888-7777-6666-555555555555"
+        link_udid = "33333333-4444-5555-6666-777777777777"
+
+        for udid in (dead_udid, live_udid, prot_udid):
+            d = var_tmp / f"com.apple.CoreSimulator.SimDevice.{udid}"
+            d.mkdir()
+            (d / "cache.dat").write_bytes(b"x" * 2048)
+        (var_tmp / f"com.apple.CoreSimulator.SimDevice.{link_udid}").symlink_to(
+            var_tmp / f"com.apple.CoreSimulator.SimDevice.{dead_udid}"
+        )
+        (var_tmp / "com.apple.launchd.other").mkdir()
+
+        simctl_json = json.dumps({"devices": {"iOS-27": [{"udid": live_udid, "name": "iPhone", "state": "Shutdown"}]}})
+
+        def fake_run(cmd, *a, **kw):
+            return subprocess.CompletedProcess(cmd, 0, stdout=simctl_json, stderr="")
+
+        future_now = time.time() + 48 * 3600
+        with mock.patch.object(ag.Path, "is_file", return_value=True), mock.patch.object(
+            ag.subprocess, "run", side_effect=fake_run
+        ):
+            # Too fresh at current wall-clock time -> nothing swept
+            self.assertEqual(
+                ag.scan_orphan_simulator_tmp_dirs(
+                    home=self.home,
+                    now_ts=time.time(),
+                    ttl_h=24.0,
+                    protected_udids={prot_udid},
+                    proc_cmds=[],
+                    var_tmp=var_tmp,
+                ),
+                [],
+            )
+
+            # Expired after 48h -> only dead, unprotected, non-symlink orphan is staged
+            cands = ag.scan_orphan_simulator_tmp_dirs(
+                home=self.home,
+                now_ts=future_now,
+                ttl_h=24.0,
+                protected_udids={prot_udid},
+                proc_cmds=[],
+                var_tmp=var_tmp,
+            )
+            self.assertEqual([c.path.name for c in cands], [f"com.apple.CoreSimulator.SimDevice.{dead_udid}"])
+            self.assertEqual(cands[0].category, "core_simulator_tmp")
+
+            # Fail-closed when simctl fails
+            with mock.patch.object(
+                ag.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="err")
+            ):
+                self.assertEqual(
+                    ag.scan_orphan_simulator_tmp_dirs(
+                        home=self.home, now_ts=future_now, ttl_h=24.0, protected_udids=set(), proc_cmds=[], var_tmp=var_tmp
+                    ),
+                    [],
+                )
+
+        # Hermetic isolation: synthetic --home must never scan real /var/tmp when var_tmp=None
+        self.assertEqual(
+            ag.scan_orphan_simulator_tmp_dirs(
+                home=self.home, now_ts=future_now, ttl_h=0.0, protected_udids=set(), proc_cmds=[]
+            ),
+            [],
+        )
+
+    def test_antigravity_config_backups_and_cli_updater_old_binaries(self) -> None:
+        acp = self.home / "Library/Application Support/orca/antigravity-chat/antigravity-acp"
+        acp.mkdir(parents=True)
+        now = time.time()
+        for idx, age_h in enumerate((72, 48, 2)):
+            p = acp / f"GEMINI.md.bak-2026112{idx}"
+            p.write_text("bak", encoding="utf-8")
+            os.utime(p, (now - age_h * 3600, now - age_h * 3600))
+
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        live_agy = local_bin / "agy"
+        live_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+        live_agy.chmod(0o755)
+        old_agy = local_bin / "agy.1796247817472707000.old"
+        old_agy.write_bytes(b"0" * 4096)
+        # No sibling live `codex` binary -> must not sweep
+        orphan_codex = local_bin / "codex.1796247817472707000.old"
+        orphan_codex.write_bytes(b"0" * 1024)
+
+        # Fresh updater backup (< 24h) is skipped; Antigravity excess config backups are still caught
+        fresh_cands = ag.scan_agent_home_ephemerals(
+            home=self.home, now_ts=now, tmp_ttl_h=24.0, cache_ttl_h=168.0, keep_backups=1, proc_cmds=[]
+        )
+        self.assertEqual([c.path.name for c in fresh_cands if c.category == "agent_updater_backup"], [])
+
+        # After 36h, stale agy backup is swept while orphan codex backup without sibling live binary is skipped
+        cands = ag.scan_agent_home_ephemerals(
+            home=self.home, now_ts=now + 36 * 3600, tmp_ttl_h=24.0, cache_ttl_h=168.0, keep_backups=1, proc_cmds=[]
+        )
+        by_cat: dict[str, list[str]] = {}
+        for c in cands:
+            by_cat.setdefault(c.category, []).append(c.path.name)
+        self.assertEqual(sorted(by_cat.get("excess_config_backup", [])), ["GEMINI.md.bak-20261120", "GEMINI.md.bak-20261121"])
+        self.assertEqual(by_cat.get("agent_updater_backup"), ["agy.1796247817472707000.old"])
+
+    def test_unmanaged_ephemeral_simulators_advisory_without_broad_flag(self) -> None:
+        udid = "6EDA1E6A-A790-4456-A3CC-26E86082FFA9"
+        sim_data = self.home / "Library/Developer/CoreSimulator/Devices" / udid / "data"
+        sim_data.mkdir(parents=True)
+        (sim_data / "state.bin").write_bytes(b"x" * 1024)
+        future_now = time.time() + 120 * 3600
+        payload = json.dumps({
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                    {"udid": udid, "name": "Phayen 商店截图 agent-tmp", "state": "Shutdown", "dataPath": str(sim_data)}
+                ]
+            }
+        })
+        with mock.patch.object(ag.Path, "is_file", return_value=True), mock.patch.object(
+            ag.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=payload, stderr="")
+        ):
+            unmanaged: list[dict[str, object]] = []
+            reapable = ag.scan_ephemeral_simulators(
+                now_ts=future_now,
+                sim_ttl_h=72.0,
+                protected_udids=set(),
+                proc_cmds=[],
+                home=self.home,
+                broad_names=False,
+                unmanaged_out=unmanaged,
+            )
+            self.assertEqual(reapable, [])
+            self.assertEqual(len(unmanaged), 1)
+            self.assertEqual(unmanaged[0]["udid"], udid)
+
+            broad = ag.scan_ephemeral_simulators(
+                now_ts=future_now,
+                sim_ttl_h=72.0,
+                protected_udids=set(),
+                proc_cmds=[],
+                home=self.home,
+                broad_names=True,
+            )
+            self.assertEqual(len(broad), 1)
+
+    def test_audit_detects_claude_worktree_leaks_off_main_worktree_anomalies_and_orphan_claude_projects(self) -> None:
+        proj = self._make_git_project("AppMain", commit_initial=True)
+        for z in ag.FOUR_ZONES:
+            (proj / z).mkdir(exist_ok=True)
+        ag.ensure_git_info_exclude(proj, "/work/", apply=True)
+        subprocess.run(["git", "-C", str(proj), "checkout", "-q", "-b", "codex/stray-branch"], check=True)
+        (proj / "dirty.txt").write_text("wip\n", encoding="utf-8")
+        (proj / ".claude/worktrees/agent-abc").mkdir(parents=True)
+
+        # Standalone full clone inside Orca/Worktrees + double-nested linked worktree + leaked .claude/worktrees
+        standalone = self.ai_root / "Orca/Worktrees/StandaloneRepo"
+        standalone.mkdir(parents=True)
+        (standalone / ".git").mkdir()
+        (standalone / ".claude/worktrees/agent-dead123").mkdir(parents=True)
+
+        nested = self.ai_root / "Orca/Worktrees/Prism/Prism/task-a"
+        nested.mkdir(parents=True)
+        (nested / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+
+        # Orphan vs live ~/.claude/projects folders
+        cp_root = self.home / ".claude/projects"
+        orphan_dir = cp_root / "-dead-worktree"
+        orphan_dir.mkdir(parents=True)
+        (orphan_dir / "sess.jsonl").write_text(json.dumps({"cwd": str(self.root / "gone-worktree")}) + "\n", encoding="utf-8")
+        live_dir = cp_root / "-live-proj"
+        live_dir.mkdir(parents=True)
+        (live_dir / "sess.jsonl").write_text(json.dumps({"cwd": str(proj)}) + "\n", encoding="utf-8")
+        unmounted_dir = cp_root / "-unmounted-vol"
+        unmounted_dir.mkdir(parents=True)
+        (unmounted_dir / "sess.jsonl").write_text(
+            json.dumps({"cwd": "/Volumes/DefinitelyNotMountedVol999/AI/Projects/Foo"}) + "\n", encoding="utf-8"
+        )
+
+        rep = ag.run_audit(ag.build_parser().parse_args(["audit", "--root", str(self.projects), "--home", str(self.home)]))
+        app = next(p for p in rep["projects"] if p["name"] == "AppMain")
+        self.assertEqual(app["leaked_claude_worktrees"], ["agent-abc"])
+        self.assertEqual(app["git_branch"], "codex/stray-branch")
+        self.assertGreaterEqual(app["git_dirty_count"], 1)
+        self.assertTrue(any("main_checkout_off_default_branch" in s for s in app["smells"]))
+        self.assertTrue(any("main_checkout_dirty" in s for s in app["smells"]))
+        self.assertTrue(any("leaked_claude_worktrees" in s for s in app["smells"]))
+
+        hyg = rep["worktrees_hygiene"]
+        self.assertIn("Orca/Worktrees/StandaloneRepo", hyg["standalone_clones"])
+        self.assertIn("Orca/Worktrees/Prism/Prism/task-a", hyg["double_nested"])
+        self.assertEqual(len(hyg["leaked_claude_worktrees"]), 1)
+        self.assertEqual([o["dir"] for o in rep["orphan_claude_projects"]], ["-dead-worktree"])
+
 
 if __name__ == "__main__":
     unittest.main()
