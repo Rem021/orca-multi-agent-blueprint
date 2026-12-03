@@ -726,6 +726,65 @@ describe('bot replies, quiet hours, disk trend and orchestration', () => {
     assert.equal(alert?.workspaceId, 'ws')
   })
 
+  test('evaluateAlerts deduplicates doctor backup-job state alerts already covered by jobs', () => {
+    const base = {
+      disk: null,
+      jobs: [
+        { name: 'backup-projects', state: 'fail' as const, time: 'now', lastOk: '', message: 'restic rc=1: ENOSPC', seconds: null },
+        { name: 'backup-hot', state: 'stale' as const, time: 'now', lastOk: '', message: 'no success in 30h', seconds: null },
+        { name: 'backup-media', state: 'ok' as const, time: 'now', lastOk: 'now', message: 'ok', seconds: 10 }
+      ],
+      doctor: {
+        checkedAt: Date.now(),
+        ok: false,
+        attention: [
+          'Backup job backup-projects is fail: restic rc=1: ENOSPC',
+          'Backup job backup-hot is stale',
+          'Backup job backup-media is installed but not loaded in launchd (run ./deploy.sh --setup-backups).',
+          'Backup job backup-media has not succeeded for 72 h (last run ok: ok)',
+          'Backup job icloud-package is absent',
+          'NAS mount /Volumes/Data is critically low on free space (0.0 GiB free, 100.0% used); Restic backups will fail until space is freed.'
+        ],
+        advice: [],
+        error: null
+      },
+      audit: { checkedAt: null, healthy: true, globalRulesInSync: true, globalTokens: 0, skillsCount: 0, skillsTokens: 0, oversizedSkills: [], mcpClaude: 0, mcpCodex: 0, projectsAudited: 0, attention: [], advice: [], flaggedProjects: [], error: null },
+      workspaces: [],
+      ephemeralSimulators: [],
+      runningQemu: [],
+      recentRuns: [],
+      recentBatches: [],
+      legacyTotalBytes: 0,
+      strandedTotalBytes: 0,
+      settings: BASE_SETTINGS,
+      nowMs: Date.now(),
+      dismissedFingerprints: new Set<string>(),
+      escalatedMap: {}
+    }
+
+    const alerts = evaluateAlerts(base)
+    const crits = alerts.filter((a) => a.severity === 'critical')
+    const doctorDetails = crits.filter((a) => a.category === 'doctor').map((a) => a.detail)
+
+    // Jobs keep their own critical alerts; exact duplicate doctor entries are suppressed.
+    assert.ok(crits.some((a) => a.fingerprint === 'job:backup-projects:fail'))
+    assert.ok(crits.some((a) => a.fingerprint === 'job:backup-hot:stale'))
+    assert.ok(!doctorDetails.some((d) => d.startsWith('Backup job backup-projects is fail')))
+    assert.ok(!doctorDetails.some((d) => d.startsWith('Backup job backup-hot is stale')))
+
+    // Non-duplicate doctor alerts (unloaded, overdue, missing-from-jobs, NAS full) remain visible.
+    assert.equal(doctorDetails.length, 4)
+    assert.ok(doctorDetails.some((d) => d.includes('not loaded in launchd')))
+    assert.ok(doctorDetails.some((d) => d.includes('has not succeeded for 72 h')))
+    assert.ok(doctorDetails.some((d) => d === 'Backup job icloud-package is absent'))
+    assert.ok(doctorDetails.some((d) => d.startsWith('NAS mount /Volumes/Data')))
+
+    // Muting the job alert also keeps the duplicate doctor copy suppressed.
+    const muted = evaluateAlerts({ ...base, mutedFingerprints: new Set(['job:backup-projects:fail']) })
+    assert.ok(!muted.some((a) => a.fingerprint === 'job:backup-projects:fail'))
+    assert.ok(!muted.some((a) => a.category === 'doctor' && a.detail.startsWith('Backup job backup-projects is fail')))
+  })
+
   test('compactTrashBatches keeps only the largest items in panel pushes', () => {
     const items = Array.from({ length: 20 }, (_, i) => ({
       index: i, category: 'work_tests', reason: '', originalPath: `/p/${i}`, stagedPath: '', sizeBytes: i * 10, stagedAt: null, project: null
