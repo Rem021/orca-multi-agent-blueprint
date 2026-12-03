@@ -34,7 +34,7 @@ agent-governor gc --workspace-only --apply --json         # apply that scope and
 ```
 
 Pass `--root <project>` to inspect one project and its nested repositories. Omit `--workspace-only` to
-include home caches, Antigravity config backups, stale CLI updater backups, simulators and LaunchServices. Use both
+include home caches, Antigravity config backups, simulators and LaunchServices. Use both
 `--skip-simulators --skip-launchservices` for filesystem-only cleanup in that wider scope. Repeat the
 preview flags when applying.
 
@@ -76,13 +76,12 @@ Each run owns one instance (`AGENT_TEST_UDID`, `AGENT_TEST_QMP`) and removes onl
 Reclaiming leftovers: a temporary name, a count or an idle state never proves an instance is finished.
 Match it to its creation record and confirm no active owner or lease first; list uncertain ones for the user.
 
-- **iOS simulators**: inspect `ephemeral_simulators` and advisory `unmanaged_ephemeral_simulators` from
-  `agent-governor gc --json`, and verify each UDID against `creation_receipt` (written after `simctl create`
-  returns its UDID). Receipt-less legacy devices can be inventoried with
-  `gc --broad-simulator-names --dry-run --json`. This flag also admits name-only
-  matches when applied. Applying the full GC also processes its other candidates. It
-  reserves each simulator, rechecks shutdown state, owner and idle time, then deletes eligible devices.
-  Device data cannot be restored from the Trash manifest.
+- **iOS simulators**: inspect `ephemeral_simulators` from `agent-governor gc --json`, and verify each UDID
+  against `creation_receipt` (written after `simctl create` returns its UDID). Receipt-less legacy devices
+  can be inventoried on demand with `gc --broad-simulator-names --dry-run --json`. This flag also admits
+  name-only matches when applied. Applying the full GC also processes its other candidates. It reserves each
+  simulator, rechecks shutdown state, owner and idle time, then deletes eligible devices. Device data cannot
+  be restored from the Trash manifest.
 - **QEMU**: match the QMP socket and runtime folder to the launch record → stop through QMP → confirm the
   process exited and nothing holds the disks → remove the disposable folder.
 - **Other VM managers**: match the instance ID you created → stop and wait → delete the instance and its
@@ -92,7 +91,7 @@ Match it to its creation record and confirm no active owner or lease first; list
 
 - **Shared simulators**: check `PRIMARY_SIMULATOR_UDID` / `SECONDARY_SIMULATOR_UDID` in `{{BLUEPRINT_DIR}}/config.env` (or `~/.orca/guard.env`). Never run two iOS test suites against the same UDID concurrently; give each parallel `xcodebuild` its own `-derivedDataPath` under `work/_tests/`, `work/_scratch/` or `Data/`.
 - **LaunchServices hygiene**: keep build outputs inside `.metadata_never_index` folders and never leave temporary `*Tests-Runner.app`, `*.xctrunner`, or scratch `.app` bundles registered in macOS LaunchServices (`🚫` ghosts). Unregister finished scratch apps with `lsregister -u <path>` (`agent-governor gc` / `agent-hygiene` also sweeps leftovers).
-- **Build artifacts across worktrees**: Rust `target/` and per-worktree `DerivedData`/`node_modules` multiply rapidly across parallel checkouts. Prefer a shared `CARGO_TARGET_DIR` (or `sccache`) for multi-worktree Rust repos, retire merged worktrees promptly (`just archive-worktree`), and check `doctor.py --summary` for low NAS free space or broken LaunchAgent paths.
+- **Build artifacts across worktrees**: Rust `target/` and per-worktree `DerivedData`/`node_modules` multiply rapidly across parallel checkouts. Use `sccache` for shared Rust compilation caching across parallel worktrees (avoid sharing one mutable `CARGO_TARGET_DIR` across concurrent writers due to Cargo lock contention), retire merged worktrees promptly (`just archive-worktree`), and check `doctor.py --summary` for low NAS free space or broken LaunchAgent entrypoints.
 - **External media drives**: when `BACKUP_MEDIA_PATH` points to an external volume (e.g. `/Volumes/...`), verify the mount exists before writing and never create mountpoint stub directories under `/Volumes/`.
 
 ## CLI patterns

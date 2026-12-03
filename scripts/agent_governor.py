@@ -112,8 +112,6 @@ BACKUP_FILE_PATTERNS = (
     ),
 )
 
-AGENT_UPDATER_BACKUP_RE = re.compile(r"^(agy|claude|codex)\.[0-9]{10,}\.old$")
-
 EPHEMERAL_SIM_RE = re.compile(
     r"^(?:agent[-_ ]?tmp\b|ephemeral[-_ ]|scratch[-_ ]sim\b|temp[-_ ]sim\b|\[agent-tmp\])"
     r"|(?:[-_ ](?:agent[-_]?tmp|ephemeral[-_]?sim|temp[-_]?sim))$",
@@ -2545,39 +2543,6 @@ def scan_agent_home_ephemerals(
                             scan_latest_activity=max(float(st.st_mtime), float(st.st_ctime)),
                         )
                     )
-
-    # Stale CLI auto-updater backup binaries in `~/.local/bin` (e.g. `agy.<timestamp>.old`)
-    local_bin = home / ".local/bin"
-    for item in _safe_children(local_bin):
-        if item.is_symlink() or not item.is_file() or path_used_by_processes(item, proc_cmds):
-            continue
-        m = AGENT_UPDATER_BACKUP_RE.fullmatch(item.name)
-        if not m:
-            continue
-        live_bin = local_bin / m.group(1)
-        if not (live_bin.is_file() and os.access(live_bin, os.X_OK)):
-            continue
-        try:
-            st = item.lstat()
-        except OSError:
-            continue
-        latest_act = max(float(st.st_mtime), float(st.st_ctime))
-        age_h = max(0.0, (now_ts - latest_act) / 3600.0)
-        if age_h < tmp_ttl_h:
-            continue
-        idle_txt = f"{age_h:.1f}h >= {tmp_ttl_h:.0f}h" if tmp_ttl_h < 48 else f"{age_h / 24.0:.1f}d"
-        candidates.append(
-            GCCandidate(
-                category="agent_updater_backup",
-                path=item,
-                size_bytes=st.st_size,
-                age_hours=round(age_h, 1),
-                reason=f"stale {m.group(1)} updater backup idle {idle_txt}",
-                scan_dev=int(st.st_dev),
-                scan_ino=int(st.st_ino),
-                scan_latest_activity=latest_act,
-            )
-        )
     return candidates
 
 
@@ -2590,7 +2555,6 @@ def scan_ephemeral_simulators(
     coordination: Path | None = None,
     only_udid: str | None = None,
     broad_names: bool = False,
-    unmanaged_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Idle Shutdown simulators created by `agent-test-device` (or, with `broad_names`, any ephemeral-looking name)."""
     if not Path("/usr/bin/xcrun").is_file():
@@ -2628,8 +2592,7 @@ def scan_ephemeral_simulators(
             if state != "Shutdown":
                 continue
             owner = MANAGED_SIM_RE.fullmatch(name)
-            broad_match = bool(EPHEMERAL_SIM_RE.search(name))
-            if not owner and not ((broad_names or unmanaged_out is not None) and broad_match):
+            if not owner and not (broad_names and EPHEMERAL_SIM_RE.search(name)):
                 continue
             if owner and pid_alive(int(owner[1])):
                 continue
@@ -2644,8 +2607,7 @@ def scan_ephemeral_simulators(
                     )
                 except (OSError, ValueError):
                     pass
-            is_unmanaged = not recorded and not broad_names
-            if is_unmanaged and unmanaged_out is None:
+            if not recorded and not broad_names:
                 continue
             if any(udid.lower() in c.lower() for c in proc_cmds):
                 continue
@@ -2664,20 +2626,17 @@ def scan_ephemeral_simulators(
                 continue
             idle_h = max(0.0, (now_ts - inspection.latest_activity) / 3600.0)
             if idle_h >= sim_ttl_h:
-                entry = {
-                    "udid": udid,
-                    "name": name,
-                    "runtime": runtime,
-                    "data_path": str(data_path),
-                    "creation_receipt": str(receipt_path) if recorded else None,
-                    "size_bytes": inspection.total_bytes,
-                    "idle_hours": round(idle_h, 1),
-                }
-                if is_unmanaged:
-                    assert unmanaged_out is not None
-                    unmanaged_out.append(entry)
-                else:
-                    reapable.append(entry)
+                reapable.append(
+                    {
+                        "udid": udid,
+                        "name": name,
+                        "runtime": runtime,
+                        "data_path": str(data_path),
+                        "creation_receipt": str(receipt_path) if recorded else None,
+                        "size_bytes": inspection.total_bytes,
+                        "idle_hours": round(idle_h, 1),
+                    }
+                )
     return reapable
 
 
@@ -3264,7 +3223,6 @@ def _gc_report(
         "manifest": None,
         "candidates": [],
         "ephemeral_simulators": [],
-        "unmanaged_ephemeral_simulators": [],
         "launchservices_ghosts": [],
         "spotlight_shields": [],
         "errors": errors,
@@ -3330,7 +3288,6 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
         xcode_cands: list[GCCandidate] = []
         home_cands: list[GCCandidate] = []
         sim_cands: list[dict[str, Any]] = []
-        unmanaged_sims: list[dict[str, Any]] = []
         shield_actions: list[dict[str, str]] = []
         coordination: Path | None = None
         protected_udids: set[str] = set()
@@ -3387,7 +3344,6 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                         proc_cmds=proc_cmds,
                         home=home,
                         broad_names=broad_sims,
-                        unmanaged_out=unmanaged_sims if not broad_sims else None,
                     )
 
         trash_root = Path(args.trash_dir).expanduser().resolve() if getattr(args, "trash_dir", None) else None
@@ -3556,7 +3512,6 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                 for c in all_fs_cands
             ],
             ephemeral_simulators=sim_cands,
-            unmanaged_ephemeral_simulators=unmanaged_sims,
             launchservices_ghosts=ls_ghosts,
             spotlight_shields=[x["path"] for x in shield_actions],
         )
@@ -4199,14 +4154,6 @@ def print_gc_human(rep: dict[str, Any]) -> None:
         print("-" * 78)
         for cat, stats in sorted(rep["categories"].items(), key=lambda kv: kv[1]["bytes"], reverse=True):
             print(f"  {cat:<28} : {stats['count']:>5} items | {format_bytes(stats['bytes']):>10}")
-    unmanaged = rep.get("unmanaged_ephemeral_simulators") or []
-    if unmanaged:
-        ub = sum(int(s.get("size_bytes", 0)) for s in unmanaged)
-        print("-" * 78)
-        print(
-            f"Advisory Simulators : {len(unmanaged)} receipt-less ephemeral simulator(s) ({format_bytes(ub)}) — "
-            "review with `gc --broad-simulator-names --dry-run --json`"
-        )
     if rep["manifest"]:
         print("-" * 78)
         print(f"Cleanup Manifest          : {rep['manifest']}")

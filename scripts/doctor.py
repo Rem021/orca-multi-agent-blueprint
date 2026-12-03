@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -571,6 +572,34 @@ def check_backup_health():
 NAS_LOW_FREE_BYTES = 20 * 1024**3
 NAS_HIGH_USED_PCT = 98.0
 NAS_HIGH_USED_FREE_CEILING = 100 * 1024**3
+_DF_KP_RE = re.compile(r'\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+(/.*)$')
+_INTERPRETER_RE = re.compile(r'^(?:python(?:\d+(?:\.\d+)*)?|sh|bash|zsh|node|ruby|osascript)$')
+_INTERPRETER_INLINE_FLAGS = frozenset({'-c', '-e', '-m'})
+
+
+def _mount_space_bounded(mount_point, timeout=5):
+    """Query free/total bytes via `df -kP` with a hard timeout so a stalled SMB share never hangs doctor."""
+    try:
+        r = subprocess.run(['/bin/df', '-kP', mount_point], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or not r.stdout:
+        return None
+    lines = [line for line in r.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    m = _DF_KP_RE.search(lines[-1])
+    if not m:
+        return None
+    total_kib, avail_kib = int(m.group(1)), int(m.group(3))
+    if total_kib <= 0:
+        return None
+    return {
+        'mount_point': mount_point,
+        'free_bytes': avail_kib * 1024,
+        'total_bytes': total_kib * 1024,
+        'used_pct': round((1.0 - avail_kib / total_kib) * 100.0, 1),
+    }
 
 
 def check_nas():
@@ -603,29 +632,20 @@ def check_nas():
                 f'NAS network, open Finder > Go > Connect to Server, enter smb:{spec} and tick '
                 '"Remember this password in my keychain"')
         attention.append(f'NAS share smb:{spec} is not mounted; Restic backups skip until it is. {hint}.')
-    elif mount_point and Path(mount_point).is_dir():
-        try:
-            st = os.statvfs(mount_point)
-            total_bytes = st.f_frsize * st.f_blocks
-            free_bytes = st.f_frsize * st.f_bavail
-            if total_bytes > 0:
-                used_pct = round((1.0 - free_bytes / total_bytes) * 100.0, 1)
-                space = {
-                    'mount_point': mount_point,
-                    'free_bytes': free_bytes,
-                    'total_bytes': total_bytes,
-                    'used_pct': used_pct,
-                }
-                if free_bytes < NAS_LOW_FREE_BYTES or (
-                    used_pct >= NAS_HIGH_USED_PCT and free_bytes < NAS_HIGH_USED_FREE_CEILING
-                ):
-                    attention.append(
-                        f'NAS mount {mount_point} is critically low on free space '
-                        f'({free_bytes / (1024**3):.1f} GiB free, {used_pct:.1f}% used); '
-                        'Restic backups will fail until space is freed.'
-                    )
-        except OSError:
-            pass
+    elif mount_point:
+        measured = _mount_space_bounded(mount_point)
+        if measured:
+            space = measured
+            free_bytes = measured['free_bytes']
+            used_pct = measured['used_pct']
+            if free_bytes < NAS_LOW_FREE_BYTES or (
+                used_pct >= NAS_HIGH_USED_PCT and free_bytes < NAS_HIGH_USED_FREE_CEILING
+            ):
+                attention.append(
+                    f'NAS mount {mount_point} is critically low on free space '
+                    f'({free_bytes / (1024**3):.1f} GiB free, {used_pct:.1f}% used); '
+                    'Restic backups will fail until space is freed.'
+                )
     return {'status': 'ok', 'configured': True, 'share': f'smb:{spec}', 'mounted': mounted,
             'saved_credential': saved, **space, 'attention': attention}
 
@@ -902,7 +922,7 @@ def check_job_python():
 
 
 def _missing_launchagent_paths(plist_path):
-    """Return missing absolute executable or user-local path arguments declared by a LaunchAgent plist."""
+    """Return missing executable or interpreter script paths declared by a LaunchAgent plist."""
     missing = []
     try:
         data = plistlib.loads(plist_path.read_bytes())
@@ -916,14 +936,19 @@ def _missing_launchagent_paths(plist_path):
     prog = data.get('Program') or (args[0] if args else None)
     if isinstance(prog, str) and prog.startswith('/') and not Path(prog).exists():
         missing.append(prog)
-    home_prefix = str(Path.home()) + '/'
-    for arg in args[1:]:
-        if not isinstance(arg, str) or not arg.startswith('/'):
-            continue
-        if not (arg.startswith('/Users/') or arg.startswith(home_prefix)):
-            continue
-        if not Path(arg).exists():
-            missing.append(arg)
+    if isinstance(prog, str) and _INTERPRETER_RE.fullmatch(Path(prog).name.lower()):
+        for arg in args[1:]:
+            if not isinstance(arg, str):
+                break
+            if arg in _INTERPRETER_INLINE_FLAGS or (
+                arg.startswith('-') and not arg.startswith('--') and (set(arg[1:]) & {'c', 'e', 'm'})
+            ):
+                break
+            if arg.startswith('-'):
+                continue
+            if arg.startswith('/') and not Path(arg).exists():
+                missing.append(arg)
+            break
     return missing
 
 

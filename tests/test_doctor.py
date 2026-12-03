@@ -984,53 +984,89 @@ class TestRulesHygieneAndClaudeProfiles(DoctorCase):
 
 
 class TestNasSpaceAndBrokenLaunchAgents(DoctorCase):
-    def test_mounted_nas_critically_low_space_raises_attention(self):
+    def test_mounted_nas_critically_low_space_and_df_timeout(self):
         nas_dir = self.home / "nas-mount"
         nas_dir.mkdir()
-        match = f"//user@nas.invalid/Data on {nas_dir} (smbfs,"
+        match = f"//user@nas.invalid/My Data on {nas_dir} (smbfs,"
         self.write_backup_config(BACKUP_NAS_SMB_MATCH=match, BACKUP_NAS_MOUNT=str(nas_dir))
 
-        low_vfs = mock.Mock(f_frsize=4096, f_blocks=(14 * 1024**4) // 4096, f_bavail=(6 * 1024**3) // 4096)
-        ok_vfs = mock.Mock(f_frsize=4096, f_blocks=(14 * 1024**4) // 4096, f_bavail=(500 * 1024**3) // 4096)
+        low_df = (
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            f"//user@nas.invalid/My Data 15032385536 15025993984 6391552 100% {nas_dir}\n"
+        )
+        ok_df = (
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            f"//user@nas.invalid/My Data 15032385536 14000000000 1032385536 93% {nas_dir}\n"
+        )
 
-        def fake_run(cmd, *a, **kw):
-            if cmd == ['/sbin/mount']:
-                return doctor.subprocess.CompletedProcess(cmd, 0, stdout=match + " nodev)\n", stderr="")
-            return doctor.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        def make_fake_run(df_mode):
+            def fake_run(cmd, *a, **kw):
+                if cmd == ['/sbin/mount']:
+                    return doctor.subprocess.CompletedProcess(cmd, 0, stdout=match + " nodev)\n", stderr="")
+                if cmd[:2] == ['/bin/df', '-kP']:
+                    if df_mode == "timeout":
+                        raise doctor.subprocess.TimeoutExpired(cmd, 5)
+                    return doctor.subprocess.CompletedProcess(cmd, 0, stdout=df_mode, stderr="")
+                return doctor.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return fake_run
 
-        with mock.patch.object(doctor.subprocess, "run", side_effect=fake_run):
-            with mock.patch.object(doctor.os, "statvfs", return_value=low_vfs):
-                low = doctor.check_nas()
-            self.assertTrue(low["mounted"])
-            self.assertEqual(len(low["attention"]), 1)
-            self.assertIn("critically low on free space", low["attention"][0])
+        with mock.patch.object(doctor.subprocess, "run", side_effect=make_fake_run(low_df)):
+            low = doctor.check_nas()
+        self.assertTrue(low["mounted"])
+        self.assertEqual(len(low["attention"]), 1)
+        self.assertIn("critically low on free space", low["attention"][0])
 
-            with mock.patch.object(doctor.os, "statvfs", return_value=ok_vfs):
-                ok = doctor.check_nas()
-            self.assertEqual(ok["attention"], [])
+        with mock.patch.object(doctor.subprocess, "run", side_effect=make_fake_run(ok_df)):
+            ok = doctor.check_nas()
+        self.assertEqual(ok["attention"], [])
 
-    def test_third_party_launchagent_missing_path_reported_in_advice(self):
+        # Timed-out df must not crash or hang doctor
+        with mock.patch.object(doctor.subprocess, "run", side_effect=make_fake_run("timeout")):
+            stalled = doctor.check_nas()
+        self.assertTrue(stalled["mounted"])
+        self.assertEqual(stalled["attention"], [])
+
+    def test_third_party_launchagent_checks_only_executable_and_interpreter_script(self):
         la_dir = self.home / "Library/LaunchAgents"
         la_dir.mkdir(parents=True, exist_ok=True)
+        live_py = self.home / "python3"
+        live_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        missing_script = self.home / "scripts/gone.py"
+        runtime_log = self.home / "Library/Logs/created-at-runtime.log"
+
+        # 1. Missing interpreter script -> flagged
+        (la_dir / "com.example.broken-script.plist").write_bytes(doctor.plistlib.dumps({
+            "Label": "com.example.broken-script",
+            "ProgramArguments": [str(live_py), "-u", str(missing_script)],
+        }))
+        # 2. Live binary with not-yet-created --log path -> NOT false-positived
         live_bin = self.home / "fake-daemon"
         live_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-        missing_cfg = self.home / "Library/Application Support/OldApp/config.json"
-        plist = la_dir / "com.example.stale-ota.plist"
-        plist.write_bytes(doctor.plistlib.dumps({
-            "Label": "com.example.stale-ota",
-            "ProgramArguments": [str(live_bin), "--config", str(missing_cfg)],
+        (la_dir / "com.example.runtime-log.plist").write_bytes(doctor.plistlib.dumps({
+            "Label": "com.example.runtime-log",
+            "ProgramArguments": [str(live_bin), "--log", str(runtime_log)],
         }))
+        # 3. Interpreter with inline `-c` / `-lc` code -> NOT false-positived
+        (la_dir / "com.example.inline-py.plist").write_bytes(doctor.plistlib.dumps({
+            "Label": "com.example.inline-py",
+            "ProgramArguments": [str(live_py), "-c", "/not/a/script"],
+        }))
+        (la_dir / "com.example.inline-sh.plist").write_bytes(doctor.plistlib.dumps({
+            "Label": "com.example.inline-sh",
+            "ProgramArguments": ["/bin/zsh", "-lc", "/not/a/script --flag"],
+        }))
+
         with mock.patch.object(doctor, "launchd_loaded", return_value=True), mock.patch(
             "migrate.launchd_disabled_labels", return_value=set()
         ):
             res = doctor.check_third_party_agents()
         self.assertEqual(len(res["broken_paths"]), 1)
-        self.assertIn("com.example.stale-ota", res["broken_paths"][0])
+        self.assertIn("com.example.broken-script", res["broken_paths"][0])
         self.assertTrue(any("missing files" in a for a in res["advice"]))
 
         # Held agents are intentionally paused and should not emit active missing-path advice
         with mock.patch.object(doctor, "launchd_loaded", return_value=False), mock.patch(
-            "migrate.launchd_disabled_labels", return_value={"com.example.stale-ota"}
+            "migrate.launchd_disabled_labels", return_value={"com.example.broken-script"}
         ):
             held = doctor.check_third_party_agents()
         self.assertEqual(held["broken_paths"], [])
