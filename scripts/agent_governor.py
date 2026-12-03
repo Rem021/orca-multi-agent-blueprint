@@ -111,6 +111,11 @@ BACKUP_FILE_PATTERNS = (
     ),
 )
 
+CORE_SIM_TMP_RE = re.compile(
+    r"^com\.apple\.CoreSimulator\.SimDevice\.([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$"
+)
+AGENT_UPDATER_BACKUP_RE = re.compile(r"^(agy|claude|codex)\.[0-9]{10,}\.old$")
+
 EPHEMERAL_SIM_RE = re.compile(
     r"^(?:agent[-_ ]?tmp\b|ephemeral[-_ ]|scratch[-_ ]sim\b|temp[-_ ]sim\b|\[agent-tmp\])"
     r"|(?:[-_ ](?:agent[-_]?tmp|ephemeral[-_]?sim|temp[-_]?sim))$",
@@ -1491,6 +1496,54 @@ def audit_project_rules(
         elif kind == "backup_file":
             smells.append(f"root_backup_file ({cname})")
 
+    # Nested `.claude/worktrees/` subagent checkouts bypass root `.worktrees/` detection
+    claude_wt_dir = proj / ".claude/worktrees"
+    if claude_wt_dir.is_dir() and not claude_wt_dir.is_symlink():
+        try:
+            leaked_wts = sorted(
+                e.name for e in os.scandir(claude_wt_dir) if not e.name.startswith(".") and e.is_dir(follow_symlinks=False)
+            )
+        except OSError:
+            leaked_wts = []
+        if leaked_wts:
+            info["leaked_claude_worktrees"] = leaked_wts
+            smells.append(
+                f"leaked_claude_worktrees ({len(leaked_wts)}; retire finished subagent checkouts under .claude/worktrees/)"
+            )
+
+    # Main project checkouts under Projects/ should stay on a clean default branch
+    if info["is_git"] and (proj / ".git").is_dir():
+        try:
+            rb = subprocess.run(
+                ["git", "-C", str(proj), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if rb.returncode == 0:
+                branch = rb.stdout.strip()
+                info["git_branch"] = branch
+                if branch and branch not in ("main", "master", "HEAD"):
+                    smells.append(f"main_checkout_off_default_branch ({branch}; keep main checkouts on main/master)")
+        except Exception:
+            pass
+        try:
+            rs = subprocess.run(
+                ["git", "-C", str(proj), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if rs.returncode == 0:
+                dirty_lines = [line for line in rs.stdout.splitlines() if line.strip()]
+                info["git_dirty_count"] = len(dirty_lines)
+                if dirty_lines:
+                    smells.append(
+                        f"main_checkout_dirty ({len(dirty_lines)} uncommitted path(s); develop in an isolated worktree)"
+                    )
+        except Exception:
+            pass
+
     return info
 
 
@@ -1603,18 +1656,85 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             audit_project_rules(p, max_lines=args.max_project_lines, max_bytes=args.max_project_bytes)
         )
 
-    # 5. Active Worktrees root-clutter audit (across depth 1..4)
+    # 5. Active Worktrees root-clutter & layout hygiene audit (across depth 1..4)
     ai_root = resolve_ai_root(projects_root)
     worktree_clutter_reports: list[dict[str, Any]] = []
+    standalone_worktree_clones: list[str] = []
+    double_nested_worktrees: list[str] = []
+    worktree_claude_leaks: list[dict[str, Any]] = []
     for wt in discover_worktree_checkouts(ai_root):
+        rel_label = str(wt.relative_to(ai_root)) if ai_root and wt.is_relative_to(ai_root) else str(wt)
         wt_clutter = [
             c
             for c in scan_root_clutter(wt)
             if c["kind"] in ("forbidden_ephemeral_dir", "leaked_claude_cwd_file")
         ]
         if wt_clutter:
-            rel_label = str(wt.relative_to(ai_root)) if ai_root and wt.is_relative_to(ai_root) else str(wt)
             worktree_clutter_reports.append({"worktree": rel_label, "path": str(wt), "clutter": wt_clutter})
+        if (wt / ".git").is_dir() and not (wt / ".git").is_symlink():
+            standalone_worktree_clones.append(rel_label)
+        rel_parts = Path(rel_label).parts
+        if "Worktrees" in rel_parts:
+            after_wt = rel_parts[rel_parts.index("Worktrees") + 1 :]
+            if any(after_wt[i].casefold() == after_wt[i + 1].casefold() for i in range(len(after_wt) - 1)):
+                double_nested_worktrees.append(rel_label)
+        wt_claude_dir = wt / ".claude/worktrees"
+        if wt_claude_dir.is_dir() and not wt_claude_dir.is_symlink():
+            try:
+                leaked = sorted(
+                    e.name for e in os.scandir(wt_claude_dir) if not e.name.startswith(".") and e.is_dir(follow_symlinks=False)
+                )
+            except OSError:
+                leaked = []
+            if leaked:
+                worktree_claude_leaks.append({"worktree": rel_label, "path": str(wt_claude_dir), "count": len(leaked), "entries": leaked})
+
+    # 5b. Orphan `~/.claude/projects/*` session folders whose recorded worktree cwd no longer exists
+    orphan_claude_projects: list[dict[str, str]] = []
+    claude_projects_dir = home / ".claude/projects"
+    if claude_projects_dir.is_dir() and not claude_projects_dir.is_symlink():
+        try:
+            proj_dirs = sorted(claude_projects_dir.iterdir())
+        except OSError:
+            proj_dirs = []
+        for cpd in proj_dirs:
+            if not cpd.is_dir() or cpd.is_symlink():
+                continue
+            recorded_cwd: str | None = None
+            try:
+                jsonl_files = sorted(
+                    (f for f in cpd.iterdir() if f.is_file() and f.suffix == ".jsonl" and not f.is_symlink()),
+                    key=lambda f: f.stat().st_mtime,
+                    reverse=True,
+                )[:3]
+            except OSError:
+                jsonl_files = []
+            for jf in jsonl_files:
+                try:
+                    with jf.open("r", encoding="utf-8", errors="ignore") as fh:
+                        for _ in range(20):
+                            line = fh.readline()
+                            if not line:
+                                break
+                            if '"cwd"' not in line:
+                                continue
+                            obj = json.loads(line)
+                            if isinstance(obj, dict) and isinstance(obj.get("cwd"), str) and obj["cwd"].startswith("/"):
+                                recorded_cwd = obj["cwd"]
+                                break
+                except (OSError, ValueError):
+                    continue
+                if recorded_cwd:
+                    break
+            if not recorded_cwd:
+                continue
+            cwd_path = Path(recorded_cwd)
+            if recorded_cwd.startswith("/Volumes/"):
+                vparts = recorded_cwd.split("/", 3)
+                if len(vparts) >= 3 and not os.path.ismount(f"/Volumes/{vparts[2]}"):
+                    continue
+            if not cwd_path.exists():
+                orphan_claude_projects.append({"dir": cpd.name, "path": str(cpd), "missing_cwd": recorded_cwd})
 
     # 6. Summary aggregation
     attention: list[str] = []
@@ -1671,6 +1791,28 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         names = ", ".join(c["name"] for c in wtr["clutter"])
         attention.append(f"[worktree:{wtr['worktree']}] root clutter ({names})")
 
+    if standalone_worktree_clones:
+        advice.append(
+            f"Standalone Git clone(s) inside Worktrees/ ({len(standalone_worktree_clones)}: "
+            f"{', '.join(standalone_worktree_clones[:4])}); main clones belong under AI/Projects/."
+        )
+    if double_nested_worktrees:
+        advice.append(
+            f"Double-nested worktree path(s) ({len(double_nested_worktrees)}: "
+            f"{', '.join(double_nested_worktrees[:4])}); flatten repeated project folders when retiring."
+        )
+    for leak in worktree_claude_leaks:
+        advice.append(
+            f"[worktree:{leak['worktree']}] leaked .claude/worktrees/ ({leak['count']} subagent checkout(s)); "
+            "review and retire finished subagent worktrees."
+        )
+    if orphan_claude_projects:
+        sample = ", ".join(x["dir"] for x in orphan_claude_projects[:3])
+        advice.append(
+            f"{len(orphan_claude_projects)} orphan ~/.claude/projects/ folder(s) point to deleted worktrees "
+            f"({sample}); review transcripts before archiving or pruning."
+        )
+
     unshielded_build_roots = ensure_build_spotlight_shields(home=home, projects_root=projects_root, apply=False)
     if unshielded_build_roots:
         labels = ", ".join(Path(x["path"]).parent.name for x in unshielded_build_roots[:4])
@@ -1697,6 +1839,12 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         "projects_audited": len(project_reports),
         "projects": project_reports,
         "worktrees_clutter": worktree_clutter_reports,
+        "worktrees_hygiene": {
+            "standalone_clones": standalone_worktree_clones,
+            "double_nested": double_nested_worktrees,
+            "leaked_claude_worktrees": worktree_claude_leaks,
+        },
+        "orphan_claude_projects": orphan_claude_projects,
         "summary": {
             "healthy": len(attention) == 0,
             "attention_count": len(attention),
@@ -2383,7 +2531,13 @@ def scan_agent_home_ephemerals(
 
     # Config backup file retention (`*.bak*`, `*.backup*`) in agent config dirs
     if keep_backups >= 0:
-        for cfg_dir in [*codex_homes, *claude_homes, home / ".gemini"]:
+        antigravity_cfg_dirs = [
+            orca_dir / "antigravity-chat/antigravity-acp",
+            orca_dir / "antigravity-chat/antigravity-cli",
+            home / ".gemini/antigravity",
+            home / ".gemini/antigravity-cli",
+        ]
+        for cfg_dir in [*codex_homes, *claude_homes, home / ".gemini", *antigravity_cfg_dirs]:
             grouped: dict[str, list[tuple[os.stat_result, Path]]] = defaultdict(list)
             for item in _safe_children(cfg_dir):
                 if not item.is_file() or item.is_symlink():
@@ -2411,7 +2565,133 @@ def scan_agent_home_ephemerals(
                             scan_latest_activity=max(float(st.st_mtime), float(st.st_ctime)),
                         )
                     )
+
+    # Stale CLI auto-updater backup binaries in `~/.local/bin` (e.g. `agy.<timestamp>.old`)
+    local_bin = home / ".local/bin"
+    for item in _safe_children(local_bin):
+        if item.is_symlink() or not item.is_file() or path_used_by_processes(item, proc_cmds):
+            continue
+        m = AGENT_UPDATER_BACKUP_RE.fullmatch(item.name)
+        if not m:
+            continue
+        live_bin = local_bin / m.group(1)
+        if not (live_bin.is_file() and os.access(live_bin, os.X_OK)):
+            continue
+        try:
+            st = item.lstat()
+        except OSError:
+            continue
+        latest_act = max(float(st.st_mtime), float(st.st_ctime))
+        age_h = max(0.0, (now_ts - latest_act) / 3600.0)
+        if age_h < tmp_ttl_h:
+            continue
+        idle_txt = f"{age_h:.1f}h >= {tmp_ttl_h:.0f}h" if tmp_ttl_h < 48 else f"{age_h / 24.0:.1f}d"
+        candidates.append(
+            GCCandidate(
+                category="agent_updater_backup",
+                path=item,
+                size_bytes=st.st_size,
+                age_hours=round(age_h, 1),
+                reason=f"stale {m.group(1)} updater backup idle {idle_txt}",
+                scan_dev=int(st.st_dev),
+                scan_ino=int(st.st_ino),
+                scan_latest_activity=latest_act,
+            )
+        )
     return candidates
+
+
+def _is_real_user_home(home: Path) -> bool:
+    try:
+        import pwd
+
+        return home.resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except Exception:
+        return False
+
+
+def scan_orphan_simulator_tmp_dirs(
+    home: Path,
+    now_ts: float,
+    ttl_h: float,
+    protected_udids: set[str],
+    proc_cmds: list[str],
+    var_tmp: Path | None = None,
+) -> list[GCCandidate]:
+    """Orphaned `/var/tmp/com.apple.CoreSimulator.SimDevice.<UDID>` folders left behind after simulator deletion."""
+    if var_tmp is None:
+        if sys.platform != "darwin" or not _is_real_user_home(home):
+            return []
+        var_tmp = Path("/var/tmp")
+    if not var_tmp.is_dir() or var_tmp.is_symlink():
+        return []
+    if not Path("/usr/bin/xcrun").is_file():
+        return []
+    try:
+        r = subprocess.run(
+            ["/usr/bin/xcrun", "simctl", "list", "devices", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return []
+        data = json.loads(r.stdout)
+        devices_map = data.get("devices")
+        if not isinstance(devices_map, dict):
+            return []
+    except Exception:
+        return []
+
+    live_udids: set[str] = set()
+    for devices in devices_map.values():
+        if not isinstance(devices, list):
+            continue
+        for dev in devices:
+            if isinstance(dev, dict) and dev.get("udid"):
+                live_udids.add(str(dev["udid"]).upper())
+
+    my_uid = os.getuid()
+    cands: list[GCCandidate] = []
+    try:
+        children = sorted(var_tmp.iterdir())
+    except OSError:
+        return []
+    for item in children:
+        m = CORE_SIM_TMP_RE.fullmatch(item.name)
+        if not m:
+            continue
+        udid = m.group(1).upper()
+        if udid in live_udids or udid in protected_udids:
+            continue
+        try:
+            ist = item.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(ist.st_mode) or not stat.S_ISDIR(ist.st_mode) or ist.st_uid != my_uid:
+            continue
+        if path_used_by_processes(item, proc_cmds) or any(udid.lower() in c.lower() for c in proc_cmds):
+            continue
+        ti = inspect_tree(item)
+        if ti.had_error or ti.has_mount_or_xdev or ti.has_nested_pin or ti.has_nested_git:
+            continue
+        age_h = max(0.0, (now_ts - ti.latest_activity) / 3600.0)
+        if age_h < ttl_h:
+            continue
+        idle_txt = f"{age_h:.1f}h >= {ttl_h:.0f}h" if ttl_h < 48 else f"{age_h / 24.0:.1f}d"
+        cands.append(
+            GCCandidate(
+                category="core_simulator_tmp",
+                path=item,
+                size_bytes=ti.total_bytes,
+                age_hours=round(age_h, 1),
+                reason=f"orphaned CoreSimulator /var/tmp dir (deleted UDID) idle {idle_txt}",
+                scan_dev=int(ist.st_dev),
+                scan_ino=int(ist.st_ino),
+                scan_latest_activity=ti.latest_activity,
+            )
+        )
+    return cands
 
 
 def scan_ephemeral_simulators(
@@ -2423,6 +2703,7 @@ def scan_ephemeral_simulators(
     coordination: Path | None = None,
     only_udid: str | None = None,
     broad_names: bool = False,
+    unmanaged_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Idle Shutdown simulators created by `agent-test-device` (or, with `broad_names`, any ephemeral-looking name)."""
     if not Path("/usr/bin/xcrun").is_file():
@@ -2460,7 +2741,8 @@ def scan_ephemeral_simulators(
             if state != "Shutdown":
                 continue
             owner = MANAGED_SIM_RE.fullmatch(name)
-            if not owner and not (broad_names and EPHEMERAL_SIM_RE.search(name)):
+            broad_match = bool(EPHEMERAL_SIM_RE.search(name))
+            if not owner and not ((broad_names or unmanaged_out is not None) and broad_match):
                 continue
             if owner and pid_alive(int(owner[1])):
                 continue
@@ -2475,7 +2757,8 @@ def scan_ephemeral_simulators(
                     )
                 except (OSError, ValueError):
                     pass
-            if not recorded and not broad_names:
+            is_unmanaged = not recorded and not broad_names
+            if is_unmanaged and unmanaged_out is None:
                 continue
             if any(udid.lower() in c.lower() for c in proc_cmds):
                 continue
@@ -2494,17 +2777,20 @@ def scan_ephemeral_simulators(
                 continue
             idle_h = max(0.0, (now_ts - inspection.latest_activity) / 3600.0)
             if idle_h >= sim_ttl_h:
-                reapable.append(
-                    {
-                        "udid": udid,
-                        "name": name,
-                        "runtime": runtime,
-                        "data_path": str(data_path),
-                        "creation_receipt": str(receipt_path) if recorded else None,
-                        "size_bytes": inspection.total_bytes,
-                        "idle_hours": round(idle_h, 1),
-                    }
-                )
+                entry = {
+                    "udid": udid,
+                    "name": name,
+                    "runtime": runtime,
+                    "data_path": str(data_path),
+                    "creation_receipt": str(receipt_path) if recorded else None,
+                    "size_bytes": inspection.total_bytes,
+                    "idle_hours": round(idle_h, 1),
+                }
+                if is_unmanaged:
+                    assert unmanaged_out is not None
+                    unmanaged_out.append(entry)
+                else:
+                    reapable.append(entry)
     return reapable
 
 
@@ -3091,6 +3377,7 @@ def _gc_report(
         "manifest": None,
         "candidates": [],
         "ephemeral_simulators": [],
+        "unmanaged_ephemeral_simulators": [],
         "launchservices_ghosts": [],
         "spotlight_shields": [],
         "errors": errors,
@@ -3155,7 +3442,9 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
 
         xcode_cands: list[GCCandidate] = []
         home_cands: list[GCCandidate] = []
+        sim_tmp_cands: list[GCCandidate] = []
         sim_cands: list[dict[str, Any]] = []
+        unmanaged_sims: list[dict[str, Any]] = []
         shield_actions: list[dict[str, str]] = []
         coordination: Path | None = None
         protected_udids: set[str] = set()
@@ -3212,6 +3501,14 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                         proc_cmds=proc_cmds,
                         home=home,
                         broad_names=broad_sims,
+                        unmanaged_out=unmanaged_sims if not broad_sims else None,
+                    )
+                    sim_tmp_cands = scan_orphan_simulator_tmp_dirs(
+                        home=home,
+                        now_ts=now_ts,
+                        ttl_h=max(ttl["tmp"], ttl["min_idle"]),
+                        protected_udids=protected_udids,
+                        proc_cmds=proc_cmds,
                     )
 
         trash_root = Path(args.trash_dir).expanduser().resolve() if getattr(args, "trash_dir", None) else None
@@ -3223,7 +3520,7 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         # Gate 01 Open-FD (`lsof`) + Gate 05 Same-Volume Atomic Trash
-        raw_fs_cands = work_cands + xcode_cands + home_cands
+        raw_fs_cands = work_cands + xcode_cands + home_cands + sim_tmp_cands
         busy_paths = find_lsof_busy_paths([c.path for c in raw_fs_cands] + [Path(s["data_path"]) for s in sim_cands])
         idle_sims = []
         for sim in sim_cands:
@@ -3380,6 +3677,7 @@ def run_gc(args: argparse.Namespace) -> dict[str, Any]:
                 for c in all_fs_cands
             ],
             ephemeral_simulators=sim_cands,
+            unmanaged_ephemeral_simulators=unmanaged_sims,
             launchservices_ghosts=ls_ghosts,
             spotlight_shields=[x["path"] for x in shield_actions],
         )
@@ -3988,6 +4286,14 @@ def print_gc_human(rep: dict[str, Any]) -> None:
         print("-" * 78)
         for cat, stats in sorted(rep["categories"].items(), key=lambda kv: kv[1]["bytes"], reverse=True):
             print(f"  {cat:<28} : {stats['count']:>5} items | {format_bytes(stats['bytes']):>10}")
+    unmanaged = rep.get("unmanaged_ephemeral_simulators") or []
+    if unmanaged:
+        ub = sum(int(s.get("size_bytes", 0)) for s in unmanaged)
+        print("-" * 78)
+        print(
+            f"Advisory Simulators : {len(unmanaged)} receipt-less ephemeral simulator(s) ({format_bytes(ub)}) — "
+            "review with `gc --broad-simulator-names --dry-run --json`"
+        )
     if rep["manifest"]:
         print("-" * 78)
         print(f"Cleanup Manifest          : {rep['manifest']}")
