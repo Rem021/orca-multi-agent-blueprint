@@ -531,8 +531,10 @@ export function evaluateAlerts(params: {
   }
 
   // 2. Blueprint LaunchAgents (backups & hygiene)
+  const criticalJobStates = new Set<string>()
   for (const job of params.jobs) {
     if (job.state === 'fail' || job.state === 'stale' || job.state === 'absent') {
+      criticalJobStates.add(`${job.name}:${job.state}`)
       push({
         fingerprint: `job:${job.name}:${job.state}`,
         severity: 'critical',
@@ -559,8 +561,11 @@ export function evaluateAlerts(params: {
     }
   }
 
-  // 3. Doctor attention items
+  // 3. Doctor attention items (skip exact duplicates of critical backup-job alerts above)
+  const doctorJobStateRe = /^Backup job (\S+) is (fail|stale|absent)(?::|\s|$)/
   for (const item of params.doctor.attention) {
+    const dupJob = doctorJobStateRe.exec(item)
+    if (dupJob && criticalJobStates.has(`${dupJob[1]}:${dupJob[2]}`)) continue
     const key = item.slice(0, 80)
     push({
       fingerprint: `doctor:${key}`,
