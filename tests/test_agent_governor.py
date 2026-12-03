@@ -82,6 +82,66 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertEqual(groups[("sessions", "directory")], (sessions.stat().st_blocks + stored.stat().st_blocks) * 512)
         self.assertEqual(groups[(".", "database_files")], db.stat().st_blocks * 512)
 
+    def test_inventory_completes_deep_tree_with_low_descriptor_limit(self):
+        root = self.root / "deep"
+        deep = root.joinpath(*(["d"] * 80))
+        deep.mkdir(parents=True)
+        payload = deep / "payload"
+        payload.write_bytes(os.urandom(8192))
+        # Isolate the descriptor limit in the CLI child, away from the test runner.
+        child = (
+            "import resource, runpy, sys\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (32, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        run = subprocess.run([sys.executable, "-c", child, str(SCRIPT_DIR / "agent_governor.py"),
+                              "inventory", "--root", str(root), "--json"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        row = json.loads(run.stdout)["roots"][0]
+        self.assertEqual(row["status"], "ok")
+        expected_blocks = root.stat().st_blocks + sum(p.stat().st_blocks for p in root.rglob("*"))
+        self.assertEqual(row["allocated_bytes"], expected_blocks * 512)
+
+    def test_inventory_rejects_replaced_ancestor_on_deep_reopen(self):
+        root = self.root / "deep"
+        branch = root / "branch"
+        deep = branch.joinpath(*(["d"] * 40))
+        deep.mkdir(parents=True)
+        (deep / "payload").write_bytes(os.urandom(8192))
+        original_open = os.open
+        branch_opens = 0
+
+        def replace_branch(name, flags, **kwargs):
+            nonlocal branch_opens
+            if name == "branch":
+                branch_opens += 1
+                if branch_opens == 2:
+                    branch.rename(self.root / "original")
+                    branch.mkdir()
+            return original_open(name, flags, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=replace_branch):
+            row = ag.inventory_root(root, set())
+        self.assertEqual(row["status"], "partial")
+        self.assertIn({"group": "branch", "errno": errno.ESTALE}, row["error_samples"])
+
+    def test_inventory_rejects_replaced_immediate_child(self):
+        branch = self.home / "branch"
+        branch.mkdir()
+        original_open = os.open
+
+        def replace_child(name, flags, **kwargs):
+            if name == "branch":
+                branch.rename(self.root / "moved")
+                branch.mkdir()
+            return original_open(name, flags, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=replace_child):
+            row = ag.inventory_root(self.home, set())
+        self.assertEqual(row["status"], "partial")
+        self.assertIn({"group": ".", "errno": errno.ESTALE}, row["error_samples"])
+
     def test_inventory_reports_incomplete_coverage_and_rejects_overlapping_roots(self):
         def inventory(*roots):
             argv = ["inventory"]
@@ -104,6 +164,13 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertTrue(partial["incomplete"])
         self.assertEqual(partial["roots"][0]["error_samples"], [{"group": ".", "errno": errno.EACCES}])
 
+    def test_audit_records_unavailable_git_status(self):
+        proj = self._make_git_project("damaged-index", commit_initial=True)
+        (proj / ".git/index").write_bytes(b"invalid fixture")
+        result = ag.audit_project_rules(proj)
+        self.assertIn("git_status_unavailable", result["infos"])
+        self.assertNotIn("git_dirty_count", result)
+
     def test_audit_layout_names_are_advisory_and_ignore_symlinks(self):
         proj = self.projects / "sample"
         for zone in ag.FOUR_ZONES:
@@ -120,6 +187,7 @@ class AgentGovernorTests(unittest.TestCase):
         result = ag.audit_project_rules(proj)
         self.assertEqual(result["report_dirs_without_date_topic"], ["2026-11-01", "20260230-impossible", "topic-20261101"])
         self.assertEqual(result["loose_output_files"], ["build.log"])
+        self.assertFalse(any("report_dirs_without" in msg or "loose_output" in msg for msg in result["smells"]))
         self.assertEqual(result["issues"], [])
 
     def _lock_mode(self, p: Path, mode: int) -> None:
@@ -1857,75 +1925,26 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertTrue(any("untracked_AGENTS.md" in x for x in rep_untracked["infos"]))
         self.assertTrue(any("redundant_GEMINI.md_pointer" in x for x in rep_untracked["smells"]))
 
-    def test_orphan_simulator_tmp_dirs_swept_and_live_or_protected_kept(self) -> None:
-        var_tmp = self.root / "var_tmp"
-        var_tmp.mkdir()
-        dead_udid = "11111111-2222-3333-4444-555555555555"
-        live_udid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
-        prot_udid = "99999999-8888-7777-6666-555555555555"
-        link_udid = "33333333-4444-5555-6666-777777777777"
+    def test_default_gc_does_not_enumerate_system_simulator_temp(self):
+        from types import SimpleNamespace
+        import pwd
 
-        for udid in (dead_udid, live_udid, prot_udid):
-            d = var_tmp / f"com.apple.CoreSimulator.SimDevice.{udid}"
-            d.mkdir()
-            (d / "cache.dat").write_bytes(b"x" * 2048)
-        (var_tmp / f"com.apple.CoreSimulator.SimDevice.{link_udid}").symlink_to(
-            var_tmp / f"com.apple.CoreSimulator.SimDevice.{dead_udid}"
-        )
-        (var_tmp / "com.apple.launchd.other").mkdir()
+        scanned = []
+        iterdir = Path.iterdir
 
-        simctl_json = json.dumps({"devices": {"iOS-27": [{"udid": live_udid, "name": "iPhone", "state": "Shutdown"}]}})
+        def observe(path):
+            if path == Path("/var/tmp"):
+                scanned.append(path)
+                return iter(())
+            return iterdir(path)
 
-        def fake_run(cmd, *a, **kw):
-            return subprocess.CompletedProcess(cmd, 0, stdout=simctl_json, stderr="")
-
-        future_now = time.time() + 48 * 3600
-        with mock.patch.object(ag.Path, "is_file", return_value=True), mock.patch.object(
-            ag.subprocess, "run", side_effect=fake_run
-        ):
-            # Too fresh at current wall-clock time -> nothing swept
-            self.assertEqual(
-                ag.scan_orphan_simulator_tmp_dirs(
-                    home=self.home,
-                    now_ts=time.time(),
-                    ttl_h=24.0,
-                    protected_udids={prot_udid},
-                    proc_cmds=[],
-                    var_tmp=var_tmp,
-                ),
-                [],
-            )
-
-            # Expired after 48h -> only dead, unprotected, non-symlink orphan is staged
-            cands = ag.scan_orphan_simulator_tmp_dirs(
-                home=self.home,
-                now_ts=future_now,
-                ttl_h=24.0,
-                protected_udids={prot_udid},
-                proc_cmds=[],
-                var_tmp=var_tmp,
-            )
-            self.assertEqual([c.path.name for c in cands], [f"com.apple.CoreSimulator.SimDevice.{dead_udid}"])
-            self.assertEqual(cands[0].category, "core_simulator_tmp")
-
-            # Fail-closed when simctl fails
-            with mock.patch.object(
-                ag.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="err")
-            ):
-                self.assertEqual(
-                    ag.scan_orphan_simulator_tmp_dirs(
-                        home=self.home, now_ts=future_now, ttl_h=24.0, protected_udids=set(), proc_cmds=[], var_tmp=var_tmp
-                    ),
-                    [],
-                )
-
-        # Hermetic isolation: synthetic --home must never scan real /var/tmp when var_tmp=None
-        self.assertEqual(
-            ag.scan_orphan_simulator_tmp_dirs(
-                home=self.home, now_ts=future_now, ttl_h=0.0, protected_udids=set(), proc_cmds=[]
-            ),
-            [],
-        )
+        args = ag.build_parser().parse_args(["gc", "--root", str(self.projects), "--home", str(self.home)])
+        with mock.patch.object(Path, "iterdir", observe), mock.patch.object(
+            pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))
+        ), mock.patch.object(ag, "scan_ephemeral_simulators", return_value=[]):
+            report = ag.run_gc(args)
+        self.assertEqual(scanned, [])
+        self.assertFalse(any(item["category"] == "core_simulator_tmp" for item in report["candidates"]))
 
     def test_antigravity_config_backups_and_cli_updater_old_binaries(self) -> None:
         acp = self.home / "Library/Application Support/orca/antigravity-chat/antigravity-acp"
@@ -2041,7 +2060,7 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertEqual(app["leaked_claude_worktrees"], ["agent-abc"])
         self.assertEqual(app["git_branch"], "codex/stray-branch")
         self.assertGreaterEqual(app["git_dirty_count"], 1)
-        self.assertTrue(any("main_checkout_off_default_branch" in s for s in app["smells"]))
+        self.assertFalse(any("main_checkout_off_default_branch" in s for s in app["smells"]))
         self.assertTrue(any("main_checkout_dirty" in s for s in app["smells"]))
         self.assertTrue(any("leaked_claude_worktrees" in s for s in app["smells"]))
 
@@ -2049,7 +2068,12 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertIn("Orca/Worktrees/StandaloneRepo", hyg["standalone_clones"])
         self.assertIn("Orca/Worktrees/Prism/Prism/task-a", hyg["double_nested"])
         self.assertEqual(len(hyg["leaked_claude_worktrees"]), 1)
-        self.assertEqual([o["dir"] for o in rep["orphan_claude_projects"]], ["-dead-worktree"])
+        self.assertEqual(rep["session_headers_read"], 0)
+        self.assertEqual(rep["orphan_claude_projects"], [])
+        sampled = ag.run_audit(ag.build_parser().parse_args(
+            ["audit", "--root", str(self.projects), "--home", str(self.home), "--sample-session-cwds"]))
+        self.assertEqual(sampled["session_headers_read"], 3)
+        self.assertEqual([o["dir"] for o in sampled["orphan_claude_projects"]], ["-dead-worktree"])
 
 
 if __name__ == "__main__":

@@ -207,6 +207,8 @@ agent-governor inventory --json               # 只读盘点 agent 主目录与�
 agent-governor audit                          # 规则文件预算、技能、项目目录规范（只读）
 ```
 
+历史路径可在审计 JSON 明细中查看。显式使用 `audit --sample-session-cwds` 可抽样检查 Claude 会话记录中的失效路径。系统模拟器临时目录可用 `inventory --root /private/var/tmp` 盘点。
+
 `gc` 会跳过 Git 跟踪的文件、被进程打开的文件、仍在租期内的任务目录、带 `.keep`/`.pinned` 标记的内容和
 `work/retained/`。`agent-hygiene` 任务每隔几小时自动运行它。
 用 `agent-governor gc --workspace-only --json` 可预览工作区文件。执行后的 `filesystem_items` 和

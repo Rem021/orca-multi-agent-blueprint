@@ -221,6 +221,8 @@ agent-governor inventory --json               # allocated disk blocks by agent h
 agent-governor audit                          # rule-file budgets, skills, project layout (read-only)
 ```
 
+Historical paths are listed in the audit JSON. Use `audit --sample-session-cwds` to explicitly sample Claude transcript headers for unavailable paths. System simulator temp folders can be inspected with `inventory --root /private/var/tmp`.
+
 `gc` skips anything tracked by Git, open by a process, leased by a live task, marked `.keep`/`.pinned`, or under
 `work/retained/`. It runs every few hours from the `agent-hygiene` job.
 Use `agent-governor gc --workspace-only --json` to preview workspace files. An applied report gives the
