@@ -217,6 +217,7 @@ agent-governor scratch --topic login-fix      # work/_scratch/…  (3-day TTL)
 agent-governor test-dir --topic login-fix     # work/_tests/…    (7-day TTL)
 agent-governor gc                             # dry run
 agent-governor gc --apply                     # move expired items to the Trash, with a restore manifest
+agent-governor inventory --json               # allocated disk blocks by agent home and system task temp
 agent-governor audit                          # rule-file budgets, skills, project layout (read-only)
 ```
 

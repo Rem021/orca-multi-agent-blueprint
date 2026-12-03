@@ -203,6 +203,7 @@ agent-governor scratch --topic login-fix      # work/_scratch/…（3 天回收�
 agent-governor test-dir --topic login-fix     # work/_tests/…（7 天回收）
 agent-governor gc                             # 预演
 agent-governor gc --apply                     # 把到期内容移进废纸篓，并写恢复清单
+agent-governor inventory --json               # 只读盘点 agent 主目录与系统任务临时目录的已分配空间
 agent-governor audit                          # 规则文件预算、技能、项目目录规范（只读）
 ```
 
