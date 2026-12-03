@@ -764,6 +764,36 @@ describe('Workspace Ops Radar worker', () => {
     }
   })
 
+  test('folds the backlog of older alert answers on load and keeps questions', async () => {
+    const reply = (id: string, sentAt: number, subject = '[Ops Radar] 健康体检发现必须处理项') => ({
+      id, sentAt, repliedAt: sentAt + 60_000, botName: 'Ram', chatId: 'chat-home', chatTitle: 'Home',
+      subject, alertCount: 1, auto: true, status: 'ready', text: '结论：NAS 又满了', seen: false
+    })
+    const host = mockHost({
+      capabilities: CAPABILITIES,
+      settings: { botName: 'Ram', botAlertMode: 'manual', desktopNotifications: false },
+      storage: {
+        'ops-radar-state-v1': {
+          version: 1,
+          replies: [reply('r3', 3_000), reply('q2', 2_000, '[Ops Radar] 主人提问：哪些空间能清理？'), reply('r1', 1_000), reply('r0', 500)]
+        }
+      },
+      results: { 'workspace.list': { workspaces: [], truncated: false }, 'statusBar.update': { ok: true } }
+    })
+    const worker = await mountWorker(
+      { default: createWorker(() => makeMockCollector({})), deactivate },
+      { host, events: ['workspace.created', 'workspace.removed', 'agent.status.changed'], commands: ['ops.summary', 'ops.refresh', 'ops.gcPreview', 'ops.gcDaily', 'ops.escalateBot'] }
+    )
+    try {
+      const snap = (await worker.request('ops.refresh', { scope: 'fast' })) as OpsSnapshot
+      assert.deepEqual(snap.replies.filter((r) => !r.seen).map((r) => r.id), ['r3', 'q2'])
+      const saved = host.data().storage['ops-radar-state-v1'] as { replies: { id: string; seen: boolean }[] }
+      assert.deepEqual(saved.replies.filter((r) => !r.seen).map((r) => r.id), ['r3', 'q2'], 'the fold is persisted')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
   test('reads the Bot answer back into the panel after a handoff', async () => {
     const sentBodies: string[] = []
     const host = mockHost({

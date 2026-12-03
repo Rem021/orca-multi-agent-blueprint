@@ -28,6 +28,7 @@ import {
   evaluateAlerts,
   extractBotReply,
   findStalledWorkers,
+  foldSupersededReplies,
   formatBytes,
   formatDurationCompact,
   HOUR_MS,
@@ -241,6 +242,8 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
             replies: Array.isArray(raw.replies) ? raw.replies.slice(0, REPLY_LIMIT) : [],
             quietHours: normalizeQuietHours(raw.quietHours)
           }
+          // Older unread answers to alert handoffs piled up before folding existed.
+          if (foldSupersededReplies(persisted.replies)) await savePersisted()
         }
       } catch {
         // Storage unavailable in restricted test/host contexts; keep in-memory state.
@@ -935,8 +938,10 @@ export function createWorker(collectorFactory: () => OpsCollector = createNodeCo
           dirty = true
         }
       }
-      if (freshlyReady.length > 0 && !stopped) {
-        const first = freshlyReady[0]
+      if (freshlyReady.length > 0) foldSupersededReplies(persisted.replies)
+      const unseenReady = freshlyReady.filter((r) => !r.seen)
+      if (unseenReady.length > 0 && !stopped) {
+        const first = unseenReady[0]
         lastNotice = {
           tone: 'info',
           message: `${first.botName} 已回复「${first.subject.replace(/^\[Ops Radar\]\s*/, '')}」，在面板里查看`,

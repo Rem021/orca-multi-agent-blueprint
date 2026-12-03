@@ -3,6 +3,7 @@
 import type {
   AuditSummary,
   BotChatSummary,
+  BotReply,
   BotInfo,
   DiskStatus,
   DoctorSummary,
@@ -566,9 +567,8 @@ export function evaluateAlerts(params: {
   for (const item of params.doctor.attention) {
     const dupJob = doctorJobStateRe.exec(item)
     if (dupJob && criticalJobStates.has(`${dupJob[1]}:${dupJob[2]}`)) continue
-    const key = item.slice(0, 80)
     push({
-      fingerprint: `doctor:${key}`,
+      fingerprint: doctorFingerprint(item),
       severity: 'critical',
       category: 'doctor',
       title: '健康体检发现必须处理项',
@@ -715,6 +715,19 @@ export function evaluateAlerts(params: {
   return alerts
 }
 
+/**
+ * Doctor lines carry live values (free GiB, restic lock ids). The fingerprint ignores them, the
+ * way `disk:critical` ignores the percentage, so a drifting number stays one issue for dedup,
+ * dismiss, mute and the 6-hour Bot cooldown instead of a fresh handoff every hour.
+ */
+export function doctorFingerprint(item: string): string {
+  const key = item
+    .replace(/<([a-z]+)\/[0-9a-f]+>/gi, '<$1>')
+    .replace(/\d+(?:\.\d+)?/g, '#')
+    .slice(0, 80)
+  return `doctor:${key}`
+}
+
 /** Build a clean, structured Chinese escalation brief for Ram Bot. */
 export function buildBotEscalationBrief(params: {
   alerts: OpsAlert[]
@@ -730,7 +743,7 @@ export function buildBotEscalationBrief(params: {
   const note = params.customNote?.trim() ?? ''
   const noteHead = note.replace(/\s+/g, ' ').slice(0, 48)
   const subject = note
-    ? `[Ops Radar] 主人提问：${noteHead}${note.length > 48 ? '…' : ''}`
+    ? `[Ops Radar] ${QUESTION_SUBJECT_MARK}：${noteHead}${note.length > 48 ? '…' : ''}`
     : active.length === 1
       ? `[Ops Radar] ${active[0].title}`
       : critCount > 0
@@ -819,6 +832,37 @@ function isInjectedUserMessage(text: string): boolean {
 /** True when one of the user messages carries this handoff's marker. */
 export function conversationHasMarker(entries: ConversationEntry[], marker: string): boolean {
   return entries.some((e) => e.kind === 'message' && e.role === 'user' && String(e.text ?? '').includes(marker))
+}
+
+/** Subject mark of a handoff that carries the user's own question. */
+export const QUESTION_SUBJECT_MARK = '主人提问'
+
+/** Whether a reply answers the user's own question rather than an alert handoff. */
+export function isQuestionReply(reply: Pick<BotReply, 'subject'>): boolean {
+  return reply.subject.includes(QUESTION_SUBJECT_MARK)
+}
+
+/**
+ * Each answer to an alert handoff restates the Bot's view of the current situation, so once a
+ * newer one is ready the older unread ones are folded (marked seen) and only the latest stays
+ * in "Needs you"; they remain in the Bot page history. Answers to the user's own questions are
+ * never folded. Mutates `replies`; returns true when anything changed.
+ */
+export function foldSupersededReplies(replies: BotReply[]): boolean {
+  const newestAt = new Map<string, number>()
+  for (const r of replies) {
+    if (r.status !== 'ready' || isQuestionReply(r)) continue
+    newestAt.set(r.botName, Math.max(newestAt.get(r.botName) ?? 0, r.sentAt))
+  }
+  let changed = false
+  for (const r of replies) {
+    if (r.status !== 'ready' || r.seen || isQuestionReply(r)) continue
+    if (r.sentAt < (newestAt.get(r.botName) ?? 0)) {
+      r.seen = true
+      changed = true
+    }
+  }
+  return changed
 }
 
 /**

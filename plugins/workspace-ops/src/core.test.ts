@@ -10,9 +10,11 @@ import {
   computeNextGcAt,
   DAY_MS,
   DEFAULT_HYGIENE_CONFIG,
+  doctorFingerprint,
   evaluateAlerts,
   extractBotReply,
   findStalledWorkers,
+  foldSupersededReplies,
   formatBytes,
   formatDurationCompact,
   HOUR_MS,
@@ -31,7 +33,7 @@ import {
   selectBotChat,
   upsertEnvKeys
 } from './core.ts'
-import type { BotInfo, OpsSettings, TrashBatch } from './protocol.ts'
+import type { BotInfo, BotReply, OpsSettings, TrashBatch } from './protocol.ts'
 
 const BASE_SETTINGS: OpsSettings = {
   botName: 'Ram',
@@ -783,6 +785,36 @@ describe('bot replies, quiet hours, disk trend and orchestration', () => {
     const muted = evaluateAlerts({ ...base, mutedFingerprints: new Set(['job:backup-projects:fail']) })
     assert.ok(!muted.some((a) => a.fingerprint === 'job:backup-projects:fail'))
     assert.ok(!muted.some((a) => a.category === 'doctor' && a.detail.startsWith('Backup job backup-projects is fail')))
+  })
+
+  test('doctorFingerprint ignores live numbers and restic object ids', () => {
+    const nas = (gib: string) => `NAS mount /Volumes/Data is critically low on free space (${gib} GiB free, 100.0% used)`
+    assert.equal(doctorFingerprint(nas('6.1')), doctorFingerprint(nas('0.0')))
+    const lock = (id: string) => `Backup job backup-hot is fail: restic rc=1: Save(<lock/${id}>) failed: sync`
+    assert.equal(doctorFingerprint(lock('ec2b68bc08')), doctorFingerprint(lock('2f420e336b')))
+    assert.notEqual(doctorFingerprint(lock('ec2b68bc08')), doctorFingerprint(lock('ec2b68bc08').replace('backup-hot', 'backup-media')))
+    assert.notEqual(doctorFingerprint(nas('1')), doctorFingerprint(nas('1').replace('/Volumes/Data', '/Volumes/Media')))
+    assert.ok(doctorFingerprint('x'.repeat(200)).length <= 'doctor:'.length + 80)
+  })
+
+  test('foldSupersededReplies keeps only the latest alert answer per Bot and every question', () => {
+    const reply = (id: string, sentAt: number, over: Partial<BotReply> = {}): BotReply => ({
+      id, sentAt, repliedAt: sentAt + 1, botName: 'Ram', chatId: 'c', chatTitle: null,
+      subject: '[Ops Radar] 健康体检发现必须处理项', alertCount: 1, auto: true, status: 'ready', text: 't', seen: false, ...over
+    })
+    const replies = [
+      reply('new', 50, { status: 'pending' }),
+      reply('latest', 40, { auto: false }),
+      reply('ask', 30, { subject: '[Ops Radar] 主人提问：哪些空间能清理？', auto: false }),
+      reply('old', 20),
+      reply('read', 15, { seen: true }),
+      reply('other-bot', 10, { botName: 'Muse' }),
+      reply('expired', 5, { status: 'expired' })
+    ]
+    assert.equal(foldSupersededReplies(replies), true)
+    const unread = replies.filter((r) => r.status === 'ready' && !r.seen).map((r) => r.id)
+    assert.deepEqual(unread, ['latest', 'ask', 'other-bot'], 'pending answers fold nothing until ready; questions and other bots stay')
+    assert.equal(foldSupersededReplies(replies), false, 'idempotent')
   })
 
   test('compactTrashBatches keeps only the largest items in panel pushes', () => {

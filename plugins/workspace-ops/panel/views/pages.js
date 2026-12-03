@@ -527,6 +527,7 @@ export function BotPage(ctx) {
   const pref = snap.settings.botChatId || 'auto'
   const mode = snap.settings.botAlertMode
   const replies = snap.replies
+  const unread = replies.filter((r) => r.status === 'ready' && !r.seen)
   const history = snap.botDispatchHistory
   /** @param {string} value @param {any} label @param {boolean} active @param {boolean} [failed] @param {string} [title] */
   const chip = (value, label, active, failed = false, title = '') =>
@@ -598,6 +599,9 @@ export function BotPage(ctx) {
     Section({
       key: 'replies',
       title: t('它的分析', 'Replies'),
+      aside: unread.length
+        ? h('button', { type: 'button', class: 'link', onClick: () => ctx.a.markSeen(unread.map((r) => r.id)) }, t('全部已读', 'Mark all read'))
+        : null,
       children: replies.length
         ? Group({ flip: true, children: replies.map((r) => ReplyItem(ctx, r)) })
         : Empty({ icon: 'bot', title: t('还没有分析回复', 'No replies yet'), hint: t('把告警交给它，或在下面直接提问。', 'Hand it an alert or ask below.') })
