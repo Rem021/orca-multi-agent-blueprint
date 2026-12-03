@@ -126,6 +126,22 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertEqual(row["status"], "partial")
         self.assertIn({"group": "branch", "errno": errno.ESTALE}, row["error_samples"])
 
+    def test_inventory_rejects_replaced_immediate_child(self):
+        branch = self.home / "branch"
+        branch.mkdir()
+        original_open = os.open
+
+        def replace_child(name, flags, **kwargs):
+            if name == "branch":
+                branch.rename(self.root / "moved")
+                branch.mkdir()
+            return original_open(name, flags, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=replace_child):
+            row = ag.inventory_root(self.home, set())
+        self.assertEqual(row["status"], "partial")
+        self.assertIn({"group": ".", "errno": errno.ESTALE}, row["error_samples"])
+
     def test_inventory_reports_incomplete_coverage_and_rejects_overlapping_roots(self):
         def inventory(*roots):
             argv = ["inventory"]
@@ -147,6 +163,13 @@ class AgentGovernorTests(unittest.TestCase):
             partial = inventory(self.home)
         self.assertTrue(partial["incomplete"])
         self.assertEqual(partial["roots"][0]["error_samples"], [{"group": ".", "errno": errno.EACCES}])
+
+    def test_audit_records_unavailable_git_status(self):
+        proj = self._make_git_project("damaged-index", commit_initial=True)
+        (proj / ".git/index").write_bytes(b"invalid fixture")
+        result = ag.audit_project_rules(proj)
+        self.assertIn("git_status_unavailable", result["infos"])
+        self.assertNotIn("git_dirty_count", result)
 
     def test_audit_layout_names_are_advisory_and_ignore_symlinks(self):
         proj = self.projects / "sample"
@@ -2045,11 +2068,11 @@ class AgentGovernorTests(unittest.TestCase):
         self.assertIn("Orca/Worktrees/StandaloneRepo", hyg["standalone_clones"])
         self.assertIn("Orca/Worktrees/Prism/Prism/task-a", hyg["double_nested"])
         self.assertEqual(len(hyg["leaked_claude_worktrees"]), 1)
-        self.assertFalse(rep["session_cwds_sampled"])
+        self.assertEqual(rep["session_headers_read"], 0)
         self.assertEqual(rep["orphan_claude_projects"], [])
         sampled = ag.run_audit(ag.build_parser().parse_args(
             ["audit", "--root", str(self.projects), "--home", str(self.home), "--sample-session-cwds"]))
-        self.assertTrue(sampled["session_cwds_sampled"])
+        self.assertEqual(sampled["session_headers_read"], 3)
         self.assertEqual([o["dir"] for o in sampled["orphan_claude_projects"]], ["-dead-worktree"])
 
 

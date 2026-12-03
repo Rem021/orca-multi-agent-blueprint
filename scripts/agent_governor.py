@@ -1516,18 +1516,18 @@ def audit_project_rules(
                  "--branch", "--no-ahead-behind"],
                 capture_output=True, text=True, errors="replace", timeout=5,
             )
-            if status.returncode == 0:
-                records = status.stdout.splitlines()
-                for line in records:
-                    if line.startswith("# branch.head "):
-                        branch = line[len("# branch.head "):]
-                        info["git_branch"] = "HEAD" if branch == "(detached)" else branch
-                        break
-                dirty_count = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in records)
-                info["git_dirty_count"] = dirty_count
-                if dirty_count:
-                    smells.append(f"main_checkout_dirty ({dirty_count} uncommitted path(s); develop in an isolated worktree)")
-        except (OSError, subprocess.TimeoutExpired):
+            status.check_returncode()
+            records = status.stdout.splitlines()
+            for line in records:
+                if line.startswith("# branch.head "):
+                    branch = line[len("# branch.head "):]
+                    info["git_branch"] = "HEAD" if branch == "(detached)" else branch
+                    break
+            dirty_count = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in records)
+            info["git_dirty_count"] = dirty_count
+            if dirty_count:
+                smells.append(f"main_checkout_dirty ({dirty_count} uncommitted path(s); develop in an isolated worktree)")
+        except (OSError, subprocess.SubprocessError):
             infos.append("git_status_unavailable")
 
     return info
@@ -1678,8 +1678,8 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     # Optional transcript sample. An unavailable cwd describes one record, not the entire folder.
     orphan_claude_projects: list[dict[str, str]] = []
     claude_projects_dir = home / ".claude/projects"
-    sample_cwds = getattr(args, "sample_session_cwds", False)
-    if sample_cwds and not claude_projects_dir.is_symlink() and claude_projects_dir.is_dir():
+    session_headers_read = 0
+    if getattr(args, "sample_session_cwds", False) and not claude_projects_dir.is_symlink() and claude_projects_dir.is_dir():
         try:
             proj_dirs = sorted(claude_projects_dir.iterdir())
         except OSError:
@@ -1699,7 +1699,9 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             for jf in jsonl_files:
                 try:
                     with jf.open("rb") as fh:
-                        for line in fh.read(65536).splitlines()[:20]:
+                        header = fh.read(65536)
+                        session_headers_read += 1
+                        for line in header.splitlines()[:20]:
                             if b'"cwd"' not in line:
                                 continue
                             try:
@@ -1821,7 +1823,7 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             "double_nested": double_nested_worktrees,
             "leaked_claude_worktrees": worktree_claude_leaks,
         },
-        "session_cwds_sampled": sample_cwds,
+        "session_headers_read": session_headers_read,
         "orphan_claude_projects": orphan_claude_projects,  # legacy key for sampled missing paths
         "summary": {
             "healthy": len(attention) == 0,
@@ -3618,6 +3620,8 @@ def inventory_root(root: Path, seen_links: set[tuple[int, int]]) -> dict[str, An
         if here.st_dev != device:
             result["mounts_skipped"] += 1
             return
+        if parts and here.st_ino != parts[-1][1]:
+            raise OSError(errno.ESTALE, "directory replaced during inventory")
         buckets[("directory", group)] += here.st_blocks * 512
         with os.scandir(fd) as entries:
             for entry in entries:
