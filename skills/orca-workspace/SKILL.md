@@ -36,7 +36,9 @@ agent-governor gc --workspace-only --apply --json         # apply that scope and
 Pass `--root <project>` to inspect one project and its nested repositories. Omit `--workspace-only` to
 include home caches, Antigravity config backups, simulators and LaunchServices. Use both
 `--skip-simulators --skip-launchservices` for filesystem-only cleanup in that wider scope. Repeat the
-preview flags when applying.
+preview flags when applying. After a branch merges via `agent-ship`, eligible unpinned default-TTL
+leases inside that worktree are released so normal GC reclaims them after the idle grace window
+instead of waiting 3-7 days.
 
 Filesystem entries move to same-volume Trash. Read `protected_skips` and `errors`, and keep the returned
 `manifest` path. Preview recovery with `agent-governor restore "<manifest>" --dry-run` and restore with

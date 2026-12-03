@@ -29,6 +29,7 @@ Exit codes: 0 merged, 2 refused, 3 rebase conflict, 4 local check failed or test
 10 paused for user decision (PR/branch ready).
 """
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import fnmatch
 import json
@@ -36,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -573,6 +575,214 @@ def resolve_main_clone(top):
     return os.path.dirname(common) if os.path.basename(common) == ".git" else None
 
 
+_PIN_MARKERS = (".keep", ".pin", ".pinned", "HOLD", ".hold")
+_WORK_EPHEMERAL_TIERS = (("_scratch", 72.0), ("_tests", 168.0))
+_SHIPPED_LEASE_TTL_HOURS = 0.5
+_GUI_HOST_COMMS = ("Orca", "Terminal", "iTerm2", "WindowServer", "launchd", "login", "tmux", "sshd")
+
+
+def _is_gui_host(comm):
+    base = os.path.basename(comm)
+    return any(base == h or base.startswith(h + ".") or ("/%s.app/" % h) in comm for h in _GUI_HOST_COMMS)
+
+
+def _process_table():
+    """{pid: (ppid, lstart, comm)} in C locale (empty on failure)."""
+    table = {}
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    try:
+        r = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                parts = line.split(None, 7)
+                if len(parts) < 7 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                table[int(parts[0])] = (int(parts[1]), " ".join(parts[2:7]), parts[7] if len(parts) > 7 else "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return table
+
+
+def _current_ancestor_pids(procs):
+    cur = os.getpid()
+    ancestors = {cur}
+    for _ in range(16):
+        info = procs.get(cur)
+        if info is None:
+            break
+        ppid = info[0]
+        parent = procs.get(ppid)
+        if ppid <= 1 or ppid in ancestors or parent is None or _is_gui_host(parent[2]):
+            break
+        ancestors.add(ppid)
+        cur = ppid
+    return ancestors
+
+
+def _lease_owners(lease):
+    owners = []
+    raw = lease.get("owners")
+    if isinstance(raw, list):
+        for o in raw:
+            if isinstance(o, (list, tuple)) and len(o) == 2 and isinstance(o[0], int) and not isinstance(o[0], bool) and o[0] > 1:
+                owners.append((o[0], str(o[1] or "")))
+    if owners:
+        return owners
+    legacy = []
+    p = lease.get("pid")
+    if isinstance(p, int) and not isinstance(p, bool) and p > 1:
+        legacy.append(p)
+    anc = lease.get("ancestor_pids")
+    if isinstance(anc, list):
+        for ap in anc:
+            if isinstance(ap, int) and not isinstance(ap, bool) and ap > 1 and ap not in legacy:
+                legacy.append(ap)
+    return [(pid, "") for pid in legacy]
+
+
+def _atomic_write_json(path, data):
+    parent = os.path.dirname(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent, prefix=".agent-lease.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.islink(path):
+            return False
+        os.replace(tmp_path, path)
+        tmp_path = None
+        return True
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def release_shipped_worktree_leases(top, main_clone=None):
+    """Best-effort post-merge release of eligible unpinned default-TTL `work/{_scratch,_tests}` leases.
+
+    Never deletes files; only expires `.agent-lease.json` so normal reversible `agent-governor gc`
+    reclaims shipped scratch/build directories after its idle grace window instead of waiting 3-7 days.
+    """
+    work_dir = os.path.join(top, "work")
+    if os.path.islink(work_dir) or not os.path.isdir(work_dir):
+        return 0
+    is_linked_wt = bool(main_clone and os.path.realpath(top) != os.path.realpath(main_clone))
+    cur_session_id = (os.environ.get("ORCA_PANE_KEY") or os.environ.get("CLAUDE_SESSION_ID") or "").strip()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    procs = None
+    my_ancestors = None
+    released = 0
+
+    for tier, default_ttl_h in _WORK_EPHEMERAL_TIERS:
+        tier_dir = os.path.join(work_dir, tier)
+        if os.path.islink(tier_dir) or not os.path.isdir(tier_dir):
+            continue
+        try:
+            names = sorted(os.listdir(tier_dir))
+        except OSError:
+            continue
+        for name in names:
+            if name.startswith("."):
+                continue
+            entry = os.path.join(tier_dir, name)
+            if os.path.islink(entry) or not os.path.isdir(entry):
+                continue
+            if any(os.path.lexists(os.path.join(entry, m)) for m in _PIN_MARKERS):
+                continue
+            lease_file = os.path.join(entry, ".agent-lease.json")
+            if os.path.islink(lease_file) or not os.path.isfile(lease_file):
+                continue
+            try:
+                with open(lease_file, encoding="utf-8", errors="ignore") as fh:
+                    lease = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(lease, dict):
+                continue
+            schema = str(lease.get("schema") or "")
+            if not schema.startswith("agent-governor-lease/") and "expires_at" not in lease:
+                continue
+            if lease.get("released_at"):
+                continue
+            ttl = lease.get("ttl_hours")
+            if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and float(ttl) > default_ttl_h + 0.01:
+                continue
+
+            if procs is None:
+                procs = _process_table()
+                my_ancestors = _current_ancestor_pids(procs)
+
+            owners = _lease_owners(lease)
+            if owners and not procs:
+                continue
+            has_my_live = False
+            has_ext_live = False
+            for pid, lstart in owners:
+                info = procs.get(pid)
+                if info is None:
+                    continue
+                if lstart and info[1] and info[1] != lstart:
+                    continue
+                if pid in my_ancestors:
+                    has_my_live = True
+                else:
+                    has_ext_live = True
+            if has_ext_live:
+                continue
+            still_unexpired = False
+            raw_exp = lease.get("expires_at")
+            if raw_exp:
+                try:
+                    exp_dt = datetime.fromisoformat(str(raw_exp))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    still_unexpired = now_dt < exp_dt
+                except (ValueError, TypeError):
+                    still_unexpired = False
+            # Do not rewrite already-expired, unowned leases (avoids bumping mtime).
+            if not has_my_live and not still_unexpired:
+                continue
+            same_session = bool(cur_session_id and str(lease.get("session_id") or "") == cur_session_id)
+            if not is_linked_wt and not has_my_live and not same_session:
+                continue
+
+            updated = dict(lease)
+            updated["owners"] = []
+            updated["pid"] = None
+            updated["pid_lstart"] = ""
+            updated["ancestor_pids"] = []
+            updated["expires_at"] = now_iso
+            updated["ttl_hours"] = _SHIPPED_LEASE_TTL_HOURS
+            updated["released_at"] = now_iso
+            updated["released_by"] = "agent-ship"
+            try:
+                if _atomic_write_json(lease_file, updated):
+                    released += 1
+            except OSError:
+                continue
+
+    if released:
+        say("released %d ephemeral work/ lease(s) for normal GC" % released)
+    return released
+
+
 def open_lock(name):
     try:
         os.makedirs(LOCK_DIR, exist_ok=True)
@@ -664,6 +874,7 @@ def _ship_local_only_locked(args, top, branch, main_clone, repo_name, default, l
         git(top, "switch", "-q", "--detach", default, check=False)
         git(top, "branch", "-D", branch, check=False)
 
+    release_shipped_worktree_leases(top, main_clone)
     orca_status(top, status="completed")
     say("fast-forwarded local %s (%s). Next task here: %s" % (default, head_sha[:8], next_task_hint(branch, default)))
     return 0
@@ -837,7 +1048,8 @@ def _ship_github_locked(args, top, branch, slug, repo, default, lock):
         orca_status(top, pr=pr, status="in-review", unread=True)
         raise Stop(6, "merge of %s at %s is awaiting confirmation; branch retained" % (pr_url, head_sha[:8]))
     say("merged %s (%s @ %s)" % (pr_url, method, head_sha[:8]))
-    cleanup_merged_branch(top, branch, head_sha, default)
+    if cleanup_merged_branch(top, branch, head_sha, default):
+        release_shipped_worktree_leases(top, resolve_main_clone(top))
     orca_status(top, pr=pr, status="completed")
     say("done. Next task here: %s" % next_task_hint(branch, base))
     return 0
@@ -853,26 +1065,27 @@ def cleanup_merged_branch(top, branch, head_sha, default):
             or git(top, "rev-parse", "HEAD").stdout.strip() != head_sha
             or git(top, "status", "--porcelain").stdout.strip()):
         say("retained local worktree because it changed during shipping")
-        return
+        return False
     if git(top, "fetch", "-q", "origin", default, check=False).returncode:
         say("retained local branch because fetching the merged base failed")
-        return
+        return True
     base = "origin/" + default
     main_clone = resolve_main_clone(top)
     if top == main_clone:
         if git(top, "switch", "-q", default, check=False).returncode:
-            return
+            return True
         if git(top, "merge", "-q", "--ff-only", base, check=False).returncode:
-            return
+            return True
     else:
         if main_clone and git(main_clone, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() == default \
                 and not git(main_clone, "status", "--porcelain", "--untracked-files=no").stdout.strip():
             if git(main_clone, "merge", "-q", "--ff-only", base, check=False).returncode == 0:
                 say("main clone fast-forwarded")
         if git(top, "switch", "-q", "--detach", base, check=False).returncode:
-            return
+            return True
     if main_clone and git(top, "rev-parse", ref, check=False).stdout.strip() == head_sha:
         git(top, "branch", "-D", branch, check=False)
+    return True
 
 
 def main(argv=None):

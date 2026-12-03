@@ -754,6 +754,158 @@ class ShipTest(unittest.TestCase):
         with mock.patch.object(ship, "BRANCH_PREFIX", "team"):
             self.assertEqual(ship.next_task_hint("claude/ui-fix", "origin/main"), "git switch -c team/<task> origin/main")
 
+    def test_post_merge_releases_eligible_work_leases_and_integrates_with_gc(self):
+        import json
+        import time
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import agent_governor as ag
+
+        main_repo, wt_repo = self._make_fixture("lease-release")
+        # Exclude work/ via .git/info/exclude so the worktree stays clean for shipping
+        git_common = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt_repo, text=True
+        ).strip()
+        exclude_file = os.path.join(git_common, "info", "exclude")
+        os.makedirs(os.path.dirname(exclude_file), exist_ok=True)
+        with open(exclude_file, "a", encoding="utf-8") as fh:
+            fh.write("\nwork/\n")
+
+        now_dt = datetime.now(timezone.utc)
+        future_3d = (now_dt + timedelta(days=3)).isoformat()
+        future_7d = (now_dt + timedelta(days=7)).isoformat()
+        future_30d = (now_dt + timedelta(days=30)).isoformat()
+        past_5d = (now_dt - timedelta(days=5)).isoformat()
+
+        def mk_lease_dir(root, tier, name, lease_data, extra_files=()):
+            d = os.path.join(root, "work", tier, name)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "artifact.log"), "w", encoding="utf-8") as fh:
+                fh.write("data\n")
+            for fname in extra_files:
+                with open(os.path.join(d, fname), "w", encoding="utf-8") as fh:
+                    fh.write("pin\n")
+            lf = os.path.join(d, ".agent-lease.json")
+            with open(lf, "w", encoding="utf-8") as fh:
+                json.dump(lease_data, fh)
+            return d, lf
+
+        procs = ship._process_table()
+        my_pid = os.getpid()
+        my_lstart = procs.get(my_pid, (0, "", ""))[1]
+        base_lease = {"schema": "agent-governor-lease/v1.5", "agent": "codex", "created_at": now_dt.isoformat()}
+
+        # Spawn a real external child process (not an ancestor of this process) to test Gate E live external owner
+        ext_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            ext_procs = ship._process_table()
+            ext_lstart = ext_procs.get(ext_proc.pid, (0, "", ""))[1]
+
+            d_mine, lf_mine = mk_lease_dir(wt_repo, "_scratch", "20261202-codex-mine", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                "pid": my_pid, "owners": [[my_pid, my_lstart]],
+            })
+            d_dead, lf_dead = mk_lease_dir(wt_repo, "_tests", "20261202-codex-build", {
+                **base_lease, "zone": "_tests", "ttl_hours": 168.0, "expires_at": future_7d,
+                "pid": 999999, "owners": [[999999, "Mon Jan  1 00:00:00 2020"]],
+            })
+            _, lf_pinned = mk_lease_dir(wt_repo, "_scratch", "20261202-codex-pinned", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                "pid": my_pid, "owners": [[my_pid, my_lstart]],
+            }, extra_files=(".keep",))
+            _, lf_extended = mk_lease_dir(wt_repo, "_tests", "20261202-codex-extended", {
+                **base_lease, "zone": "_tests", "ttl_hours": 720.0, "expires_at": future_30d,
+                "pid": my_pid, "owners": [[my_pid, my_lstart]],
+            })
+            _, lf_ext = mk_lease_dir(wt_repo, "_scratch", "20261202-codex-other", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                "pid": ext_proc.pid, "owners": [[ext_proc.pid, ext_lstart]],
+            })
+            _, lf_old = mk_lease_dir(wt_repo, "_scratch", "20261201-codex-already-expired", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": past_5d,
+                "pid": 999998, "owners": [],
+            })
+            old_mtime = os.path.getmtime(lf_old)
+
+            # Symlinked lease entry must never be followed
+            outside = os.path.join(self._tmp, "outside-lease")
+            os.makedirs(outside)
+            outside_lf = os.path.join(outside, ".agent-lease.json")
+            with open(outside_lf, "w", encoding="utf-8") as fh:
+                json.dump({**base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                           "pid": my_pid, "owners": [[my_pid, my_lstart]]}, fh)
+            os.symlink(outside, os.path.join(wt_repo, "work", "_scratch", "20261202-codex-link"))
+
+            self._commit(wt_repo, {"app.py": "x = 10\n"}, "feat: ship me")
+
+            # --dry-run and --no-merge must never touch any lease
+            self.assertEqual(self._run_ship_in(wt_repo, ["--dry-run"])[0], 0)
+            self.assertEqual(self._run_ship_in(wt_repo, ["--no-merge"])[0], 10)
+            for lf in (lf_mine, lf_dead, lf_pinned, lf_extended, lf_ext, lf_old, outside_lf):
+                with open(lf, encoding="utf-8") as fh:
+                    self.assertNotIn("released_at", json.load(fh), lf)
+
+            # Confirmed local merge releases ONLY eligible leases (mine + dead in linked worktree)
+            rc, out = self._run_ship_in(wt_repo, [])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("released 2 ephemeral work/ lease(s)", out)
+
+            for lf in (lf_mine, lf_dead):
+                with open(lf, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.assertEqual(data["released_by"], "agent-ship")
+                self.assertEqual(data["owners"], [])
+                self.assertIsNone(data["pid"])
+                self.assertEqual(data["ttl_hours"], 0.5)
+
+            for lf in (lf_pinned, lf_extended, lf_ext, lf_old, outside_lf):
+                with open(lf, encoding="utf-8") as fh:
+                    self.assertNotIn("released_at", json.load(fh), lf)
+            self.assertEqual(os.path.getmtime(lf_old), old_mtime)
+
+            # Verify agent-governor gc honors the 2h idle grace window then reclaims both released dirs
+            # without waiting 3-7 days, while still protecting pinned / extended / external-owned dirs.
+            live_pids, _ = ag.snapshot_running_processes()
+            cands_now, _ = ag.scan_work_ephemeral_candidates(
+                [Path(wt_repo)], time.time() + 60, 72.0, 168.0, 2.0, live_pids, []
+            )
+            self.assertNotIn(Path(d_mine), [c.path for c in cands_now])
+            self.assertNotIn(Path(d_dead), [c.path for c in cands_now])
+
+            cands_later, _ = ag.scan_work_ephemeral_candidates(
+                [Path(wt_repo)], time.time() + 2.5 * 3600, 72.0, 168.0, 2.0, live_pids, []
+            )
+            reclaimed = {c.path for c in cands_later}
+            self.assertIn(Path(d_mine), reclaimed)
+            self.assertIn(Path(d_dead), reclaimed)
+            self.assertNotIn(Path(lf_pinned).parent, reclaimed)
+            self.assertNotIn(Path(lf_extended).parent, reclaimed)
+            self.assertNotIn(Path(lf_ext).parent, reclaimed)
+
+            # On main_clone, an unrelated dead-owner lease is NOT released; only this process's own lease is
+            _, main_dead_lf = mk_lease_dir(main_repo, "_scratch", "20261202-other-dead", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                "pid": 999997, "owners": [[999997, "Mon Jan  1 00:00:00 2020"]],
+            })
+            _, main_mine_lf = mk_lease_dir(main_repo, "_scratch", "20261202-main-mine", {
+                **base_lease, "zone": "_scratch", "ttl_hours": 72.0, "expires_at": future_3d,
+                "pid": my_pid, "owners": [[my_pid, my_lstart]],
+            })
+            subprocess.check_call(["git", "switch", "-q", "-c", "codex/main-ship"], cwd=main_repo)
+            self._commit(main_repo, {"app.py": "x = 11\n"}, "feat: main clone ship")
+            rc2, out2 = self._run_ship_in(main_repo, [])
+            self.assertEqual(rc2, 0, out2)
+            with open(main_dead_lf, encoding="utf-8") as fh:
+                self.assertNotIn("released_at", json.load(fh))
+            with open(main_mine_lf, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh).get("released_by"), "agent-ship")
+        finally:
+            ext_proc.terminate()
+            try:
+                ext_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ext_proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()
