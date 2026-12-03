@@ -4,6 +4,11 @@ Notable changes to `orca-multi-agent-blueprint`. Versions follow [Semantic Versi
 
 ## [Unreleased]
 
+- Stop Bot replies piling up in Workspace Ops Radar: only the latest answer to an alert handoff stays
+  under Needs you (older unread ones fold into the Bot page history, answers to your own questions
+  stay), each reply has a one-tap ✓, Needs you and the Bot page get **Mark all read**, and opening the
+  chat marks it read. Doctor alert fingerprints ignore live numbers and restic lock ids, so a NAS
+  that stays full is no longer handed off again every hour.
 - Sweep excess Antigravity config backups in `agent-governor gc`; audit leaked `.claude/worktrees/`,
   dirty main checkouts, and opt-in session path sampling (`audit --sample-session-cwds`); report low NAS
   free space (with a bounded `df` check) and missing third-party LaunchAgent executables/scripts in `doctor.py`.

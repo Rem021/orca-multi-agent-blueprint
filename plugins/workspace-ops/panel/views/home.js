@@ -95,17 +95,28 @@ function InboxSection(ctx) {
   const route = routePreview(snap)
   const sending = isBusy(snap, 'bot-send')
   const hasAlerts = items.some((i) => i.kind === 'alert')
+  const replyIds = items.flatMap((i) => (i.kind === 'reply' ? [i.reply.id] : []))
   const visible = ctx.ui.inboxAll ? items : items.slice(0, 4)
+  const links = [
+    replyIds.length > 1
+      ? h(
+          'button',
+          { key: 'seen', type: 'button', class: 'link', title: t('Bot 的回复全部标为已读', 'Mark every Bot reply read'), onClick: () => ctx.a.markSeen(replyIds) },
+          t('全部已读', 'Mark all read')
+        )
+      : null,
+    hasAlerts
+      ? h(
+          'button',
+          { key: 'bot', type: 'button', class: 'link', disabled: sending, onClick: () => ctx.a.escalate({}) },
+          sending ? t('发送中…', 'Sending…') : t(`全部交给 ${route.botName}`, `Hand all to ${route.botName}`)
+        )
+      : null
+  ].filter(Boolean)
   return Section({
     key: 'inbox',
     title: t('需要你', 'Needs you'),
-    aside: hasAlerts
-      ? h(
-          'button',
-          { type: 'button', class: 'link', disabled: sending, onClick: () => ctx.a.escalate({}) },
-          sending ? t('发送中…', 'Sending…') : t(`全部交给 ${route.botName}`, `Hand all to ${route.botName}`)
-        )
-      : null,
+    aside: links.length ? h('div', { class: 'section-links' }, links) : null,
     children: Group({
       class: 'inbox',
       flip: true,
@@ -185,7 +196,10 @@ function ReplyRow(ctx, id, reply) {
     leading: h('span', { class: 'glyph tone-info' }, icon('bot', { size: 15 })),
     title: t(`${reply.botName} 回复了你`, `${reply.botName} replied`),
     subtitle: open ? cleanSubject(reply.subject) : plainText(reply.text) || t('已处理完，没写文字结论', 'Done, no written answer'),
-    trailing: h('span', { class: 'meta num' }, formatAgo(reply.repliedAt, ctx.now)),
+    trailing: [
+      h('span', { key: 'ago', class: 'meta num' }, formatAgo(reply.repliedAt, ctx.now)),
+      Button({ key: 'seen', kind: 'quiet', size: 'sm', icon: 'check', title: t('知道了', 'Got it'), onClick: () => ctx.a.markSeen([reply.id]) })
+    ],
     onClick: () => ctx.a.toggle(id),
     children: Collapse({
       open,
@@ -199,7 +213,17 @@ function ReplyRow(ctx, id, reply) {
           'div',
           { class: 'inline-actions' },
           Button({ kind: 'secondary', size: 'sm', icon: 'check', label: t('知道了', 'Got it'), onClick: () => ctx.a.markSeen([reply.id]) }),
-          Button({ kind: 'ghost', size: 'sm', icon: 'external', label: t('打开聊天', 'Open chat'), onClick: () => ctx.a.openBot(reply.botName) })
+          Button({
+            kind: 'ghost',
+            size: 'sm',
+            icon: 'external',
+            label: t('打开聊天', 'Open chat'),
+            title: t('在聊天里看，这条随之标为已读', 'Read it in the chat; marks it read'),
+            onClick: () => {
+              ctx.a.openBot(reply.botName)
+              ctx.a.markSeen([reply.id])
+            }
+          })
         )
       )
     })

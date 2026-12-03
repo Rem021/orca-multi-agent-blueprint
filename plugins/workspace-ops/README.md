@@ -13,7 +13,7 @@ One calm home page answers "is everything fine, and what needs me?"; details ope
 | Home section | What it shows | One-tap actions |
 | --- | --- | --- |
 | Status | A one-line verdict (all good / N things need you / N critical), next cleanup, last update | Refresh, settings |
-| Needs you | Critical alerts, new Bot replies, agents waiting on you, other warnings | **Go** (focuses the exact terminal pane), hand to the Bot, dismiss for 24 h, mute until it changes |
+| Needs you | Critical alerts, the Bot's latest reply, agents waiting on you, other warnings | **Go** (focuses the exact terminal pane), hand to the Bot, dismiss for 24 h, mute until it changes, ✓ / **Mark all read** for replies |
 | Cleanup | Countdown to the next `agent-governor` run, what the next run will clear, Orca worktree cleanup, history | **Clean now** (to Trash, with an **Undo** toast), preview, session-end or deep cleanup |
 | Space | Free space with a capacity bar (hatched = reclaimable), 7-day free-space trend and forecast, top folders | Opens the full ranking |
 | Agents | Running / waiting / blocked counts, busy workspaces, orchestration workers that exited without reporting | Click a row to jump to it |
@@ -41,6 +41,11 @@ the window ends) and the refresh interval live in the plugin's own settings and 
 3. Each handoff carries a marker (`ops-radar#<id>`). The worker reads the chat back
    (`orca agent read`) and, once the Bot's turn is done, shows its final answer under
    **Needs you** with a desktop notification. The Bot is told not to reply to the plugin.
+4. Each answer to an alert handoff restates the current situation, so only the latest one stays
+   under **Needs you**; older unread ones fold into the Bot page history. Answers to your own
+   questions stay until read. Clear one with its ✓, all with **Mark all read**, or by opening
+   the chat. Doctor alerts ignore live numbers (free GiB, restic lock ids), so a drifting value
+   is the same issue and is handed off at most once per 6 hours.
 
 ## How it works
 

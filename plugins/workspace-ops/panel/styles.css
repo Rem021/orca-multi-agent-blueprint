@@ -160,6 +160,7 @@ button { font: inherit; color: inherit; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 4px 7px; min-height: 22px; }
 .section-head h2 { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--fg-2); }
 .section-meta { font-size: 11px; color: var(--fg-3); }
+.section-links { display: flex; align-items: baseline; gap: 14px; }
 
 .link {
   appearance: none;
